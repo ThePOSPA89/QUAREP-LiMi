@@ -1,0 +1,152 @@
+"""Fiji bridge. The supplied WG14 engine is bundled without modifications."""
+import hashlib
+import json
+import platform
+import sys
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+
+if sys.version_info < (3, 10):
+    raise RuntimeError("WG14 requires Python 3.10 or newer. Select a CPython executable, not Fiji Jython.")
+
+import numpy as np
+import pandas as pd
+import matplotlib
+import wg14_engine as engine
+from argparse import Namespace
+
+
+def validate(config):
+    windows = config["windows"]
+    if not windows or len(windows) != len(set(windows)):
+        raise ValueError("Provide distinct window labels, for example: 1h 24h")
+    for window in windows:
+        duration = pd.Timedelta(window)
+        if pd.isna(duration) or duration <= pd.Timedelta(0):
+            raise ValueError("Window durations must be positive: " + window)
+    limits = engine.parse_limits(config["limits"])
+    if set(limits) - set(windows):
+        raise ValueError("Each limit label must match an analysed window label exactly.")
+    if any(not np.isfinite(v) or v < 0 for v in limits.values()):
+        raise ValueError("Limits must be finite and nonnegative.")
+    for key in ("gap_tolerance", "mean_flag", "baseline"):
+        if not np.isfinite(config[key]):
+            raise ValueError(key + " must be finite")
+    if config["gap_tolerance"] < 1:
+        raise ValueError("Gap tolerance must be at least 1.")
+    if config["mean_flag"] < 0:
+        raise ValueError("Mean flag must be nonnegative.")
+    bounds = config.get("valid_range")
+    if bounds is not None and (len(bounds) != 2 or not all(np.isfinite(bounds)) or bounds[0] > bounds[1]):
+        raise ValueError("Valid range must be two finite values: minimum maximum.")
+    if config["mode"] not in ("compare", "merge", "per_file", "by_room"):
+        raise ValueError("Unrecognised analysis mode")
+    paths = [Path(p).resolve(strict=True) for p in config["inputs"]]
+    if not paths or len(paths) != len(set(paths)):
+        raise ValueError("Choose one or more distinct input CSV files.")
+    if any(not p.is_file() or p.suffix.lower() != ".csv" for p in paths):
+        raise ValueError("All inputs must be CSV files.")
+    return paths, Namespace(**{**config, "limits": limits})
+
+
+def plan_jobs(paths, mode):
+    if mode == "compare":
+        return [(engine.output_stem([str(p) for p in paths]), paths, None)]
+    if mode == "merge":
+        keys = {engine.room_key(p) for p in paths}
+        name = keys.pop() if len(keys) == 1 else "merged"
+        return [(name, paths, name)]
+    if mode == "per_file":
+        return [(p.stem, [p], None) for p in paths]
+    return [(room, files, room) for room, files in engine.group_by_room(paths).items()]
+
+
+def main(config_path):
+    config_path = Path(config_path).resolve()
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    paths, args = validate(config)
+    out = config_path.parent
+    manifest = {
+        "plugin_version": "1.0.0",
+        "started_utc": datetime.now(timezone.utc).isoformat(),
+        "versions": {"python": platform.python_version(), "numpy": np.__version__,
+                     "pandas": pd.__version__, "matplotlib": matplotlib.__version__},
+        "engine_sha256": hashlib.sha256(Path(engine.__file__).read_bytes()).hexdigest(),
+        "configuration": config,
+        "inputs": [{"path": str(p), "bytes": p.stat().st_size,
+                    "modified_ns": p.stat().st_mtime_ns} for p in paths],
+        "jobs": [],
+    }
+    manifest_path = out / "manifest.json"
+
+    def save_manifest():
+        temporary = manifest_path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(manifest, indent=2, allow_nan=False), encoding="utf-8")
+        temporary.replace(manifest_path)
+
+    save_manifest()
+    collected = []
+    jobs = plan_jobs(paths, args.mode)
+    for number, (name, files, merge_as) in enumerate(jobs, 1):
+        # Prefix with an index: names can collide across directories and filesystems.
+        safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)[:100] or "group"
+        stem = "%03d_%s" % (number, safe_name)
+        destination = out / stem
+        item = {"group": name, "inputs": [str(p) for p in files], "output_directory": stem}
+        manifest["jobs"].append(item)
+        print("[%d/%d] %s" % (number, len(jobs), name), flush=True)
+        try:
+            summary = engine.run_group([str(p) for p in files], args, destination,
+                                       safe_name, quiet=True, merge_as=merge_as)
+            item["status"] = "ok" if not summary.empty and summary["n_windows"].sum() else "no_valid_windows"
+            item["valid_windows"] = int(summary["n_windows"].sum()) if not summary.empty else 0
+            if not summary.empty:
+                summary.insert(0, "group", name)
+                summary.insert(1, "source_files", ";".join(str(p) for p in files))
+                collected.append(summary)
+                for _, row in summary.iterrows():
+                    if row["n_windows"] == 0:
+                        print("  %s @ %s: NO VALID WINDOWS; compliance undetermined" % (row["sensor"], row["window"]))
+                    else:
+                        result = "no limit supplied" if pd.isna(row["limit_C"]) else ("within limit" if row["compliant"] else "OVER LIMIT")
+                        print("  %s @ %s: max %.2f C; %s; %d windows" %
+                              (row["sensor"], row["window"], row["dT_max_C"], result, row["n_windows"]))
+            if args.same_room and args.mode == "compare":
+                frame = engine.load_wide([str(p) for p in files], time_col=args.time_col)
+                frame, _ = engine.clean_readings(frame, args.keep_fault_values, args.valid_range)
+                spread = engine.inter_sensor_spread(frame, engine.infer_step(frame.index))
+                if len(spread):
+                    spread.rename("spread_C").to_csv(destination / "inter_sensor_spread.csv", index_label="timestamp")
+                    print("  Same-room spread: max %.2f C, mean %.2f C (%d bins with >=2 sensors)" %
+                          (spread.max(), spread.mean(), len(spread)))
+                else:
+                    print("  Same-room spread: no bins with >=2 sensors.")
+        except Exception as exc:
+            item.update(status="failed", error="%s: %s" % (type(exc).__name__, exc))
+            traceback.print_exc()
+        save_manifest()
+        sys.stdout.flush()
+
+    if collected:
+        combined = pd.concat(collected, ignore_index=True)
+        combined.to_csv(out / "all_groups_dT_summary.csv", index=False)
+        if combined["dT_max_C"].notna().any():
+            engine.make_overview(combined, args.limits, out / "all_groups_dT_overview.png", "group")
+    failed = sum(job["status"] == "failed" for job in manifest["jobs"])
+    usable = sum(job["status"] == "ok" for job in manifest["jobs"])
+    empty = sum(job["status"] == "no_valid_windows" for job in manifest["jobs"])
+    manifest.update(finished_utc=datetime.now(timezone.utc).isoformat(),
+                    status="partial_failure" if failed else ("no_valid_windows" if not usable else ("completed_with_skips" if empty else "completed")))
+    save_manifest()
+    print("Finished: %d usable, %d failed, %d without valid windows.\nResults: %s" %
+          (usable, failed, empty, out), flush=True)
+    return 2 if failed else (3 if not usable else (4 if empty else 0))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1]))
+    except Exception:
+        traceback.print_exc()
+        sys.exit(1)

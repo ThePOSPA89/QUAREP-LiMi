@@ -1,0 +1,233 @@
+import ij.IJ;
+import ij.Prefs;
+import ij.gui.GenericDialog;
+import ij.plugin.PlugIn;
+import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
+import java.text.SimpleDateFormat;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import javax.swing.*;
+import javax.swing.filechooser.FileNameExtensionFilter;
+
+/** Fiji/ImageJ 1 plugin; numerical analysis executes in external CPython. */
+public class WG14_Temperature_Analysis implements PlugIn {
+    static final String TITLE = "WG14 Room Temperature Analysis";
+    static final String[] MODES = {"Compare selected CSV files", "Merge selected files of ONE room",
+        "Analyse every CSV in a folder separately", "Group folder CSVs by room and merge years"};
+    static final String[] MODE_KEYS = {"compare", "merge", "per_file", "by_room"};
+    static final Set<String> LEGACY = new HashSet<String>(Arrays.asList(
+        "window_delta_T_summary.csv", "sensor_window_delta_T_max.csv",
+        "sliding_window_delta_T.csv", "temperature_humidity_correlation.csv"));
+
+    public void run(String ignored) {
+        try {
+            GenericDialog first = new GenericDialog(TITLE);
+            first.addMessage("Temperature CSV analysis using the supplied WG14 Python engine.\nRequires Python 3.10+ with NumPy, pandas 2.x and Matplotlib.");
+            first.addChoice("Analysis mode", MODES, MODES[0]);
+            first.showDialog();
+            if (first.wasCanceled()) return;
+            int mode = first.getNextChoiceIndex();
+            List<File> inputs = chooseInputs(mode);
+            if (inputs.isEmpty()) return;
+
+            GenericDialog settings = new GenericDialog(TITLE + " - Settings");
+            settings.addStringField("Python executable", Prefs.get("wg14.python", IJ.isWindows() ? "python" : "python3"), 42);
+            settings.addStringField("Window durations (space separated)", "1h 24h", 30);
+            settings.addStringField("Limits (optional; e.g. 1h=1.0 24h=2.0)", "", 30);
+            settings.addStringField("Timestamp column", "timestamp", 24);
+            settings.addNumericField("Mean flag threshold (C; tentative)", 1.5, 2);
+            settings.addNumericField("Plot baseline (C)", 23.0, 2);
+            settings.addNumericField("Gap tolerance (multiple of window)", 1.5, 2);
+            settings.addStringField("Valid temperature range (optional; e.g. 5 40)", "", 20);
+            settings.addCheckbox("Keep logger fault values (-40 and 60 C)", false);
+            settings.addCheckbox("Include humidity plot when available", false);
+            settings.addCheckbox("Sensors are co-located in ONE room (compare mode only)", false);
+            settings.addCheckbox("Open combined summary in ImageJ", true);
+            settings.addCheckbox("Open overview chart in ImageJ", true);
+            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nCalculations retain the original count-based window and gap rules.\nThe next dialog selects a parent folder for a NEW results directory.");
+            settings.showDialog();
+            if (settings.wasCanceled()) return;
+            String python = settings.getNextString().trim();
+            List<String> windows = tokens(settings.getNextString());
+            List<String> limits = tokens(settings.getNextString());
+            String timeCol = settings.getNextString().trim();
+            double mean = settings.getNextNumber(), baseline = settings.getNextNumber(), gap = settings.getNextNumber();
+            List<String> range = tokens(settings.getNextString());
+            boolean keepFaults = settings.getNextBoolean(), humidity = settings.getNextBoolean(), sameRoom = settings.getNextBoolean();
+            boolean openSummary = settings.getNextBoolean(), openChart = settings.getNextBoolean();
+            if (python.isEmpty() || timeCol.isEmpty() || windows.isEmpty()) throw new IllegalArgumentException("Python executable, timestamp column and windows are required.");
+            if (!Double.isFinite(mean) || mean < 0 || !Double.isFinite(baseline) || !Double.isFinite(gap) || gap < 1)
+                throw new IllegalArgumentException("Enter finite numeric settings; mean threshold >= 0 and gap tolerance >= 1.");
+            if (range.size() != 0 && range.size() != 2) throw new IllegalArgumentException("Valid range must be blank or two numbers, e.g. 5 40.");
+            List<Double> bounds = null;
+            if (!range.isEmpty()) {
+                double low = Double.parseDouble(range.get(0)), high = Double.parseDouble(range.get(1));
+                if (!Double.isFinite(low) || !Double.isFinite(high) || low > high) throw new IllegalArgumentException("Invalid temperature range.");
+                bounds = Arrays.asList(low, high);
+            }
+            if (sameRoom && mode != 0) throw new IllegalArgumentException("Same-room sensor spread is available in Compare mode. Merging files creates one continuous sensor record.");
+            File parent = chooseDirectory("Choose parent folder for WG14 results", inputs.get(0).getParentFile());
+            if (parent == null) return;
+            Path runDir = Files.createTempDirectory(parent.toPath(), "WG14_" + new SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date()) + "_");
+            Map<String,Object> config = new LinkedHashMap<String,Object>();
+            List<String> paths = new ArrayList<String>();
+            for (File file : inputs) paths.add(file.getCanonicalPath());
+            config.put("mode", MODE_KEYS[mode]); config.put("inputs", paths);
+            config.put("windows", windows); config.put("limits", limits); config.put("time_col", timeCol);
+            config.put("mean_flag", mean); config.put("baseline", baseline); config.put("gap_tolerance", gap);
+            config.put("valid_range", bounds); config.put("keep_fault_values", keepFaults);
+            config.put("with_humidity", humidity); config.put("same_room", sameRoom);
+            Files.write(runDir.resolve("wg14_run.json"), json(config).getBytes(StandardCharsets.UTF_8));
+            Prefs.set("wg14.python", python);
+            launch(python, runDir, openSummary, openChart);
+        } catch (Exception ex) { IJ.error(TITLE, ex.getClass().getSimpleName() + ": " + ex.getMessage()); }
+    }
+
+    static List<String> tokens(String input) {
+        return input.trim().isEmpty() ? new ArrayList<String>() : Arrays.asList(input.trim().split("\\s+"));
+    }
+
+    static File chooseDirectory(String title, File start) {
+        JFileChooser chooser = new JFileChooser(start);
+        chooser.setDialogTitle(title); chooser.setFileSelectionMode(JFileChooser.DIRECTORIES_ONLY);
+        return chooser.showOpenDialog(IJ.getInstance()) == JFileChooser.APPROVE_OPTION ? chooser.getSelectedFile() : null;
+    }
+
+    static List<File> chooseInputs(int mode) throws IOException {
+        List<File> result = new ArrayList<File>();
+        if (mode >= 2) {
+            File dir = chooseDirectory("Choose folder of input CSV files (not recursive)", null);
+            if (dir == null) return result;
+            File[] files = dir.listFiles();
+            if (files == null) throw new IOException("Cannot read directory: " + dir);
+            Arrays.sort(files);
+            for (File f : files) if (f.isFile() && f.getName().toLowerCase(Locale.ROOT).endsWith(".csv") && !f.getName().startsWith(".")
+                && !f.getName().toLowerCase(Locale.ROOT).endsWith("_dt_summary.csv") && !LEGACY.contains(f.getName())) result.add(f);
+        } else {
+            JFileChooser chooser = new JFileChooser();
+            chooser.setDialogTitle("Select temperature CSV file(s)"); chooser.setMultiSelectionEnabled(true);
+            chooser.setFileFilter(new FileNameExtensionFilter("CSV files", "csv"));
+            if (chooser.showOpenDialog(IJ.getInstance()) != JFileChooser.APPROVE_OPTION) return result;
+            File[] selected = chooser.getSelectedFiles();
+            if (selected.length == 0 && chooser.getSelectedFile() != null) selected = new File[]{chooser.getSelectedFile()};
+            for (File f : selected) {
+                if (!f.isFile() || !f.getName().toLowerCase(Locale.ROOT).endsWith(".csv")) throw new IOException("Not a CSV file: " + f);
+                result.add(f);
+            }
+        }
+        if (result.isEmpty()) throw new IOException("No input CSV files found.");
+        return result;
+    }
+
+    static void launch(final String python, final Path runDir, final boolean openSummary, final boolean openChart) {
+        final AtomicBoolean cancel = new AtomicBoolean(false);
+        final JDialog progress = new JDialog(IJ.getInstance(), TITLE, false);
+        JPanel panel = new JPanel(); panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
+        panel.setBorder(BorderFactory.createEmptyBorder(16,16,16,16));
+        panel.add(new JLabel("Running WG14 analysis. Progress is shown in the ImageJ Log."));
+        JButton button = new JButton("Cancel analysis");
+        button.addActionListener(e -> { cancel.set(true); button.setEnabled(false); button.setText("Cancelling..."); });
+        panel.add(Box.createVerticalStrut(12)); panel.add(button);
+        progress.setContentPane(panel); progress.setDefaultCloseOperation(JDialog.DO_NOTHING_ON_CLOSE);
+        progress.pack(); progress.setLocationRelativeTo(IJ.getInstance()); progress.setVisible(true);
+        new SwingWorker<Integer,Void>() {
+            protected Integer doInBackground() throws Exception {
+                IJ.log("WG14 results: " + runDir);
+                return WG14_Temperature_Analysis.execute(python, runDir, cancel, true);
+            }
+            protected void done() {
+                progress.dispose();
+                try {
+                    int code = get();
+                    if (code == 130) { IJ.showMessage(TITLE, "Analysis cancelled. Partial results and run.log are in:\n" + runDir); return; }
+                    if (openSummary && Files.exists(runDir.resolve("all_groups_dT_summary.csv"))) IJ.open(runDir.resolve("all_groups_dT_summary.csv").toString());
+                    if (openChart && Files.exists(runDir.resolve("all_groups_dT_overview.png"))) IJ.open(runDir.resolve("all_groups_dT_overview.png").toString());
+                    String status = code == 0 ? "Analysis completed." : code == 2 ? "One or more groups failed. Review manifest.json and run.log." :
+                        code == 3 ? "No valid analysis windows. Review record lengths, sampling intervals and gaps." :
+                        code == 4 ? "Analysis completed with groups that have no valid windows. Review manifest.json." :
+                        "Analysis failed (exit " + code + "). Check Python 3.10+ and dependencies; review run.log.";
+                    IJ.showMessage(TITLE, status + "\nResults: " + runDir);
+                } catch (Exception ex) { IJ.error(TITLE, "Could not run Python: " + ex.getMessage() + "\nUse the full path to your Python executable.\nLog/results: " + runDir); }
+            }
+        }.execute();
+    }
+
+    /** Shared by the GUI and headless integration checks; no shell is invoked. */
+    static int execute(String python, Path runDir, AtomicBoolean cancelled, boolean logToImageJ) throws Exception {
+        Path engineDir = Files.createDirectories(runDir.resolve("engine"));
+        for (String name : Arrays.asList("wg14_engine.py", "wg14_bridge.py")) {
+            try (InputStream stream = WG14_Temperature_Analysis.class.getResourceAsStream("/" + name)) {
+                if (stream == null) throw new IOException("Missing bundled resource: " + name);
+                Files.copy(stream, engineDir.resolve(name), StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+        ProcessBuilder builder = new ProcessBuilder(python, "-u", engineDir.resolve("wg14_bridge.py").toString(), runDir.resolve("wg14_run.json").toString());
+        builder.directory(runDir.toFile()); builder.redirectErrorStream(true);
+        builder.environment().put("MPLBACKEND", "Agg");
+        builder.environment().put("MPLCONFIGDIR", Files.createDirectories(runDir.resolve(".matplotlib")).toString());
+        builder.environment().put("PYTHONIOENCODING", "utf-8");
+        builder.environment().put("PYTHONUTF8", "1");
+        // Fiji can set these for its embedded Python, which must not leak into CPython.
+        builder.environment().remove("PYTHONHOME"); builder.environment().remove("PYTHONPATH");
+        builder.redirectOutput(runDir.resolve("run.log").toFile());
+        Files.write(runDir.resolve("launcher_status.txt"), "running\n".getBytes(StandardCharsets.UTF_8));
+        Process process;
+        try { process = builder.start(); }
+        catch (IOException ex) {
+            Files.write(runDir.resolve("run.log"), ("Could not start Python executable: " + python + "\n" + ex + "\n").getBytes(StandardCharsets.UTF_8));
+            Files.write(runDir.resolve("launcher_status.txt"), "start_failed\n".getBytes(StandardCharsets.UTF_8));
+            throw ex;
+        }
+        int code;
+        try (BufferedReader log = Files.newBufferedReader(runDir.resolve("run.log"), StandardCharsets.UTF_8)) {
+            while (true) {
+                if (logToImageJ) { String line; while ((line = log.readLine()) != null) IJ.log(line); }
+                if (cancelled.get()) {
+                    process.destroy();
+                    if (!process.waitFor(3, TimeUnit.SECONDS)) { process.destroyForcibly(); process.waitFor(); }
+                    code = 130; break;
+                }
+                if (process.waitFor(250, TimeUnit.MILLISECONDS)) {
+                    if (logToImageJ) { String line; while ((line = log.readLine()) != null) IJ.log(line); }
+                    code = process.exitValue(); break;
+                }
+            }
+        } finally { if (process.isAlive()) process.destroyForcibly(); }
+        Files.write(runDir.resolve("launcher_status.txt"), (code == 130 ? "cancelled\n" : "exit_code=" + code + "\n").getBytes(StandardCharsets.UTF_8));
+        return code;
+    }
+
+    static String json(Object value) {
+        if (value == null) return "null";
+        if (value instanceof String) {
+            StringBuilder result = new StringBuilder("\"");
+            for (char c : ((String)value).toCharArray()) {
+                if (c == '"' || c == '\\') result.append('\\').append(c);
+                else if (c < 32) result.append(String.format("\\u%04x", (int)c)); else result.append(c);
+            }
+            return result.append('"').toString();
+        }
+        if (value instanceof Map) {
+            List<String> parts = new ArrayList<String>();
+            for (Map.Entry<?,?> entry : ((Map<?,?>)value).entrySet()) parts.add(json(entry.getKey().toString()) + ":" + json(entry.getValue()));
+            return "{" + String.join(",", parts) + "}";
+        }
+        if (value instanceof Collection) {
+            List<String> parts = new ArrayList<String>();
+            for (Object item : (Collection<?>)value) parts.add(json(item));
+            return "[" + String.join(",", parts) + "]";
+        }
+        return value.toString();
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length != 3 || !args[0].equals("--run")) {
+            System.err.println("Usage: java -cp WG14_Temperature_Analysis.jar:ij.jar WG14_Temperature_Analysis --run /path/to/python /path/to/run_directory");
+            System.exit(64);
+        }
+        System.exit(execute(args[1], Paths.get(args[2]).toAbsolutePath(), new AtomicBoolean(false), false));
+    }
+}

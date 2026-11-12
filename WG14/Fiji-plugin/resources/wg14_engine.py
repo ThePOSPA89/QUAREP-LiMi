@@ -1,0 +1,1093 @@
+#!/usr/bin/env python3
+"""
+WG14 room-temperature protocol — sliding-window DeltaT analysis.
+
+Implements the WG14 publication formula:
+
+    DeltaT_max(tau) =      max          (   max        T(t)  -     min        T(t) )
+                     t_m in [0, t_end-tau]  t in [t_m, t_m+tau]      t in [t_m, t_m+tau]
+
+  - slide a window of duration tau sample-by-sample across the record
+  - for each window position: DeltaT = max(T) - min(T) inside the window
+  - report the MAXIMUM DeltaT across all window positions
+  - do this for tau = 1 h and 24 h (12 h optional, some vendor specs use it)
+
+The window spans exactly tau: with sampling step dt it holds tau/dt + 1 readings
+(e.g. 13 readings at 5 min for 1 h), so both endpoints t_m and t_m+tau are
+included. Only windows lying completely inside the record are evaluated.
+
+Compliance (AIM 2): vendor room specs give a tolerance PER timescale, so limits
+are per window: --limits 1h=1.0 24h=2.0 tests DeltaT_max <= limit for each
+window that has one. Windows without a limit fall back to the tentative AIM 3
+mean flag (mean DeltaT > 1.5 C "problematic"; SD threshold still undefined).
+
+The formula assumes a continuous record. Real logger files have dropouts, so
+`analyse()` additionally discards windows that straddle a data gap (see
+--gap-tolerance). That guard lives outside `window_delta_t()`, which stays a
+pure implementation of the formula.
+
+Input formats, all auto-detected:
+  - ELV logger export  : Time,Temperature(C),Humidity(%),Dewpoint(C),HeatIndex(C)
+                         one file = one sensor, named after the file stem
+  - wide               : timestamp + one column per sensor
+  - long / tidy        : timestamp, sensor_id, ..., temperature_C
+
+In the Freiburg dataset one channel is one ROOM (CH1..CH8) and one file is one
+room-year. Several files loaded together are therefore compared side by side, but
+the AIM 3 inter-sensor spread stays off unless --same-room says they are co-located.
+
+Outputs per group:
+  <stem>_dT_summary.csv  — per (sensor, window): DeltaT max/p95/p99/mean/median,
+                           time of the maximum, limit + compliance + % windows over,
+                           window counts, and per-sensor coverage (span, %, largest gap)
+  <stem>_dT_plot.png     — raw temperatures (auto min–max envelope on long records),
+                           one DeltaT panel per window with its limit line,
+                           optional humidity panel (--with-humidity),
+                           zoom on the worst event, and a month x hour heatmap of
+                           the shortest-window DeltaT on records >= 60 days
+Batch / by-room runs additionally write all_*_dT_summary.csv and an overview bar
+chart (all_*_dT_overview.png) comparing every room against the limits.
+
+Usage:
+    python3 wg14_sliding_window_V2.py 2019CH1A.CSV
+    python3 wg14_sliding_window_V2.py 2019CH*.CSV                 # 8 rooms, compared
+    python3 wg14_sliding_window_V2.py roomA_*.CSV --same-room     # AIM 3 spread
+    python3 wg14_sliding_window_V2.py data.csv --windows 1h 12h 24h \
+            --limits 1h=1.0 12h=1.5 24h=2.0 --with-humidity
+"""
+
+from __future__ import annotations
+
+import argparse
+import io
+import os
+import re
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+
+TIME_CANDIDATES = ("timestamp", "time", "datetime", "date_time", "date")
+TEMPERATURE_CANDIDATES = ("temperature", "temp", "t_c")
+# Columns an environmental logger writes alongside temperature. Never sensors.
+COMPANION_CANDIDATES = ("humidity", "dewpoint", "heatindex", "pressure", "co2")
+
+
+def _norm(name: object) -> str:
+    """Normalise a column name for loose matching."""
+    return str(name).strip().lower().replace(" ", "").replace("_", "").replace("-", "")
+
+
+def _matches(name: object, candidates: tuple[str, ...]) -> bool:
+    n = _norm(name)
+    return any(c.replace("_", "") in n for c in candidates)
+
+
+# ----------------------------------------------------------------------
+# Loading
+# ----------------------------------------------------------------------
+def read_csv_tolerant(path: str | Path) -> pd.DataFrame:
+    """Read a CSV, tolerating NUL padding written by a failing logger / SD card.
+
+    17 of the 61 Freiburg exports contain a contiguous block of NUL bytes where
+    records were lost. The surviving records parse normally once the NULs are
+    stripped; the lost ones are simply absent and show up as a time gap.
+
+    Removing the NULs splices the truncated record before the block onto the first
+    record after it, leaving one malformed line per corrupted block. That line is
+    dropped and reported — it is a genuinely unrecoverable reading, not a parser
+    quirk to be papered over silently.
+    """
+    path = Path(path)
+    raw = path.read_bytes()
+    if b"\x00" not in raw:
+        return pd.read_csv(io.BytesIO(raw))
+
+    raw = raw.replace(b"\x00", b"")
+    try:
+        return pd.read_csv(io.BytesIO(raw))
+    except pd.errors.ParserError:
+        df = pd.read_csv(io.BytesIO(raw), on_bad_lines="skip")
+        data_lines = raw.count(b"\n") - 1  # minus the header
+        dropped = data_lines - len(df)
+        print(f"  ! {path.name}: NUL-corrupted block; dropped {dropped} malformed "
+              f"line(s) at the corruption boundary ({len(df):,} readings kept).")
+        return df
+
+
+def _find_time_col(df: pd.DataFrame, time_col: str) -> str | None:
+    by_norm = {_norm(c): c for c in df.columns}
+    return by_norm.get(_norm(time_col)) or next(
+        (c for c in df.columns if _matches(c, TIME_CANDIDATES)), None
+    )
+
+
+def load_one(path: str | Path, time_col: str = "timestamp") -> pd.DataFrame:
+    """Load one file into a time-indexed wide frame (one column per sensor)."""
+    path = Path(path)
+    df = read_csv_tolerant(path)
+    by_norm = {_norm(c): c for c in df.columns}
+
+    # --- long / tidy format -> pivot to wide ---
+    if "sensorid" in by_norm and any(_matches(c, ("temperaturec", "temperature")) for c in df.columns):
+        tcol = _find_time_col(df, time_col)
+        if tcol is None:
+            raise ValueError(f"{path.name}: no time column found. Columns: {list(df.columns)}")
+        value_col = next(c for c in df.columns if _matches(c, TEMPERATURE_CANDIDATES))
+        df[tcol] = pd.to_datetime(df[tcol], errors="coerce")
+        df = df.dropna(subset=[tcol])
+        wide = df.pivot_table(index=tcol, columns=by_norm["sensorid"], values=value_col)
+        wide.index.name = "timestamp"
+        return wide.sort_index()
+
+    # --- locate the time column ---
+    tcol = _find_time_col(df, time_col)
+    if tcol is None:
+        raise ValueError(f"{path.name}: no time column found. Columns: {list(df.columns)}")
+
+    df[tcol] = pd.to_datetime(df[tcol], errors="coerce")
+    df = df.dropna(subset=[tcol]).set_index(tcol).sort_index()
+    df.index.name = "timestamp"
+
+    # DST fall-back (and logger hiccups) duplicate timestamps — a handful per
+    # room per year. Left in, they crash the side-by-side concat downstream
+    # (pandas cannot reindex a duplicated axis), so dedup at the source.
+    dup = df.index.duplicated(keep="first")
+    if dup.any():
+        df = df[~dup]
+
+    temp_cols = [c for c in df.columns if _matches(c, TEMPERATURE_CANDIDATES)]
+    companions = [c for c in df.columns if _matches(c, COMPANION_CANDIDATES)]
+
+    if len(temp_cols) == 1:
+        # Single-sensor logger export: the file is the sensor. Name it after the
+        # file so several channels can be loaded side by side.
+        series = pd.to_numeric(df[temp_cols[0]], errors="coerce")
+        return series.rename(path.stem).to_frame()
+
+    # --- generic wide: every non-companion column is a sensor ---
+    sensors = [c for c in df.columns if c not in companions]
+    out = df[sensors].apply(pd.to_numeric, errors="coerce")
+    out = out.loc[:, out.notna().any()]
+    if out.empty:
+        raise ValueError(f"{path.name}: no numeric sensor columns found.")
+    return out
+
+
+def load_wide(paths: list[str] | str, time_col: str = "timestamp") -> pd.DataFrame:
+    """Load one or many files and outer-join them on the time index.
+
+    Channels are NOT resampled onto a shared grid here: each sensor keeps its own
+    timestamps, because the Freiburg channels only share ~500 of ~94 000 stamps.
+    `analyse()` works per sensor on that sensor's own timeline.
+    """
+    if isinstance(paths, (str, Path)):
+        paths = [paths]
+
+    frames = []
+    for p in paths:
+        frame = load_one(p, time_col=time_col)
+        for col in frame.columns:
+            name, k = str(col), 2
+            while name in {c for f in frames for c in f.columns}:
+                name, k = f"{col}_{k}", k + 1
+            if name != str(col):
+                frame = frame.rename(columns={col: name})
+        frames.append(frame)
+
+    df = pd.concat(frames, axis=1).sort_index()
+    df = df[~df.index.duplicated(keep="first")]
+    if df.empty:
+        raise ValueError("No data loaded.")
+    return df
+
+
+def load_merged(paths: list[str] | list[Path], name: str,
+                time_col: str = "timestamp") -> pd.DataFrame:
+    """Concatenate several files of the SAME room into one continuous series.
+
+    Used to join a room's yearly exports (2019CH1A .. 2026CH1A) into a single
+    record. The files are stacked in time, not side by side; the year boundaries
+    become ordinary gaps that the gap guard in `analyse()` handles.
+    """
+    series = []
+    for p in paths:
+        frame = load_one(p, time_col=time_col)
+        if frame.shape[1] != 1:
+            raise ValueError(
+                f"{Path(p).name} holds {frame.shape[1]} sensors; merging is only "
+                f"defined for single-sensor files."
+            )
+        series.append(frame.iloc[:, 0])
+
+    merged = pd.concat(series).sort_index()
+    # Overlapping exports would otherwise double-count a reading.
+    merged = merged[~merged.index.duplicated(keep="first")]
+    return merged.rename(name).to_frame()
+
+
+def load_humidity(paths: list[str] | list[Path], merge_as: str | None = None,
+                  time_col: str = "timestamp") -> pd.DataFrame | None:
+    """Relative-humidity companion series from logger files, for the plot only.
+
+    The ELV station logs humidity alongside temperature; it never enters the
+    DeltaT analysis (the protocol is about temperature) but a panel of it is
+    cheap context. Returns None when no input carries a humidity column.
+    """
+    frames: list[pd.Series] = []
+    for p in map(Path, paths):
+        try:
+            df = read_csv_tolerant(p)
+        except Exception:
+            continue
+        tcol = _find_time_col(df, time_col)
+        hcol = next((c for c in df.columns if "humidity" in _norm(c)), None)
+        if tcol is None or hcol is None:
+            continue
+        stamps = pd.to_datetime(df[tcol], errors="coerce")
+        series = pd.to_numeric(df[hcol], errors="coerce")
+        series.index = stamps
+        series = series[series.index.notna()].sort_index()
+        series = series[~series.index.duplicated(keep="first")]
+        if series.notna().any():
+            frames.append(series.rename(merge_as or p.stem))
+
+    if not frames:
+        return None
+    if merge_as:
+        out = pd.concat(frames).sort_index()
+        out = out[~out.index.duplicated(keep="first")].to_frame()
+    else:
+        out = pd.concat(frames, axis=1).sort_index()
+    return out
+
+
+# The ELV logger reports the endpoints of its measuring range when the probe is
+# faulty or disconnected. Left in, a single such reading turns into a 100 K DeltaT
+# (60 - -40) and dominates the maximum for a whole room.
+FAULT_VALUES = (-40.0, 60.0)
+
+
+def clean_readings(
+    df: pd.DataFrame,
+    keep_faults: bool = False,
+    valid_range: tuple[float, float] | None = None,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Blank out sensor-fault codes and out-of-range readings. Returns (df, counts)."""
+    out = df.copy()
+    dropped: dict[str, int] = {}
+
+    for col in out.columns:
+        series = out[col]
+        bad = pd.Series(False, index=series.index)
+        if not keep_faults:
+            bad |= series.isin(FAULT_VALUES)
+        if valid_range is not None:
+            lo, hi = valid_range
+            bad |= series.notna() & ((series < lo) | (series > hi))
+        n = int(bad.sum())
+        if n:
+            out[col] = series.mask(bad)
+            dropped[str(col)] = n
+
+    return out, dropped
+
+
+def infer_step(index: pd.DatetimeIndex) -> pd.Timedelta:
+    """Median sampling interval — never hard-code 1 min."""
+    step = index.to_series().diff().median()
+    if pd.isna(step) or step <= pd.Timedelta(0):
+        raise ValueError("Could not infer a positive sampling interval from timestamps.")
+    return step
+
+
+def sensor_quality(series: pd.Series, step: pd.Timedelta) -> dict:
+    """Coverage of one sensor's record: span, % of expected readings, largest hole.
+
+    With 61 room-year files the first question is which records are usable at
+    all; these columns make that triage possible from the summary alone.
+    """
+    span = series.index[-1] - series.index[0]
+    expected = int(span / step) + 1
+    gaps = series.index.to_series().diff().dropna()
+    return {
+        "span_start": series.index[0],
+        "span_end": series.index[-1],
+        "coverage_pct": round(100.0 * len(series) / expected, 1) if expected > 0 else np.nan,
+        "largest_gap": gaps.max() if len(gaps) else pd.Timedelta(0),
+    }
+
+
+# ----------------------------------------------------------------------
+# Core sliding-window DeltaT
+# ----------------------------------------------------------------------
+def window_delta_t(series: pd.Series, n_samples: int) -> pd.Series:
+    """DeltaT for every window position: max - min over a trailing window of n_samples.
+
+    Inner term of the formula, max T(t) - min T(t) for t in [t_m, t_m+tau];
+    the caller takes the outer max over t_m. Rolling in pandas is trailing, so
+    each value is labelled with the window END (t_m + tau), not its start.
+    `min_periods=n_samples` keeps only windows fully inside the record.
+    """
+    roll = series.rolling(window=n_samples, min_periods=n_samples)
+    return roll.max() - roll.min()
+
+
+def analyse(
+    df: pd.DataFrame,
+    windows: list[str],
+    mean_flag: float,
+    limits: dict[str, float] | None = None,
+    gap_tolerance: float = 1.5,
+) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """Run the sliding-window analysis for each sensor and window width.
+
+    A count-based window assumes samples are evenly spaced. These records are not:
+    they contain dropouts and multi-day holes, so n consecutive samples can span
+    far more than the nominal width. Any window whose real elapsed span exceeds
+    `gap_tolerance` x the nominal width is discarded rather than reported as a
+    short-term excursion it never was.
+
+    Compliance semantics: a per-window limit (AIM 2 — vendor tolerances are per
+    timescale) is tested against DeltaT_max. The single mean flag stays as the
+    tentative AIM 3 descriptor; the two answer different questions, so both are
+    reported. Percentiles and the % of windows over the limit are included
+    because DeltaT_max alone is dominated by the single worst event of the
+    record; p95/p99 separate a chronically unstable room from one door-open.
+
+    Returns:
+        summary : one row per (sensor, window) with statistics, compliance,
+                  and per-sensor coverage
+        traces  : {window_label: DataFrame of per-window DeltaT time series per sensor}
+    """
+    limits = limits or {}
+    rows = []
+    traces: dict[str, pd.DataFrame] = {}
+    quality: dict[str, dict] = {}
+
+    for w_label in windows:
+        w = pd.Timedelta(w_label)
+        limit = limits.get(w_label)
+        per_sensor = {}
+
+        for sensor in df.columns:
+            # Each sensor is analysed on its own timeline; a joined frame is mostly
+            # NaN when channels do not share timestamps.
+            series = df[sensor].dropna()
+            if len(series) < 2:
+                print(f"  ! {sensor}: fewer than 2 readings; skipping.")
+                continue
+
+            step = infer_step(series.index)
+            if sensor not in quality:
+                quality[sensor] = sensor_quality(series, step)
+
+            # [t_m, t_m+tau] includes both endpoints: tau/step intervals = +1 readings.
+            n = int(round(w / step)) + 1
+            if n < 2 or w < step:
+                print(f"  ! {sensor} @ {w_label}: window smaller than the sampling "
+                      f"step ({step}); skipping.")
+                continue
+            if n > len(series):
+                print(f"  ! {sensor} @ {w_label}: window ({n} samples) exceeds the "
+                      f"record ({len(series)} samples); skipping.")
+                continue
+
+            dT = window_delta_t(series, n)
+
+            # Elapsed time actually covered by each trailing n-sample window.
+            span = series.index.to_series().diff(n - 1)
+            straddles_gap = span > w * gap_tolerance
+            dropped = int((straddles_gap & dT.notna()).sum())
+            dT = dT.mask(straddles_gap)
+
+            per_sensor[sensor] = dT
+            valid = dT.dropna()
+            has = len(valid) > 0
+            rows.append({
+                "sensor": sensor,
+                "window": w_label,
+                "n_samples": n,
+                "dT_max_C": round(float(valid.max()), 2) if has else np.nan,
+                "dT_max_time": valid.idxmax() if has else pd.NaT,
+                "dT_p95_C": round(float(valid.quantile(0.95)), 2) if has else np.nan,
+                "dT_p99_C": round(float(valid.quantile(0.99)), 2) if has else np.nan,
+                "dT_mean_C": round(float(valid.mean()), 2) if has else np.nan,
+                "dT_median_C": round(float(valid.median()), 2) if has else np.nan,
+                "n_windows": int(len(valid)),
+                "n_windows_dropped_gap": dropped,
+                "limit_C": limit,
+                "pct_windows_gt_limit": (round(100.0 * float((valid > limit).mean()), 2)
+                                         if has and limit is not None else np.nan),
+                "compliant": (bool(valid.max() <= limit)
+                              if has and limit is not None else None),
+                "flag_mean_gt_thr": bool(valid.mean() > mean_flag) if has else False,
+                **quality[sensor],
+            })
+
+        if per_sensor:
+            traces[w_label] = pd.DataFrame(per_sensor).sort_index()
+
+    return pd.DataFrame(rows), traces
+
+
+def inter_sensor_spread(df: pd.DataFrame, step: pd.Timedelta | None = None) -> pd.Series:
+    """Instantaneous spread across sensors (max - min at each timestamp).
+
+    Meeting decision: inter-sensor comparison belongs to AIM 3 (>=3 sensors).
+
+    ONLY meaningful for sensors in the SAME room. In the Freiburg dataset one
+    channel is one room, so running this across CH1..CH8 would measure the
+    difference between rooms, not the uniformity within one. Hence --same-room
+    must be given explicitly; see main().
+
+    Channels rarely share exact timestamps, so readings are first binned onto a
+    common grid (the median sampling step). Only bins holding at least two
+    sensors contribute — otherwise the "spread" would be one sensor against itself.
+    """
+    if df.shape[1] < 2:
+        return pd.Series(dtype=float)
+
+    if step is None:
+        step = infer_step(df.index)
+    binned = df.resample(step).mean()
+    enough = binned.notna().sum(axis=1) >= 2
+    spread = (binned.max(axis=1) - binned.min(axis=1))[enough]
+    return spread.dropna()
+
+
+# ----------------------------------------------------------------------
+# Plot
+# ----------------------------------------------------------------------
+def plot_bin(index: pd.DatetimeIndex, max_points: int = 3000) -> pd.Timedelta | None:
+    """Bin width for plotting, or None when the record is small enough to draw raw.
+
+    A merged multi-year room is millions of points; matplotlib draws them slowly
+    and the result is unreadable ink. Above `max_points` the panels switch to a
+    binned representation: min–max envelope for temperatures, bin-max for DeltaT
+    (max preserves the worst case — the quantity the protocol reports).
+    """
+    if len(index) <= max_points:
+        return None
+    span = index[-1] - index[0]
+    return max(span / max_points, pd.Timedelta("1min"))
+
+
+def worst_event(traces: dict[str, pd.DataFrame]) -> tuple[str, str, pd.Timestamp, float] | None:
+    """(window, sensor, end time, value) of the largest DeltaT in the shortest window.
+
+    The shortest window is the diagnostic one: its maximum is a localisable event
+    (door, AC dropout, artefact), while a 24 h maximum is spread over a whole day.
+    """
+    if not traces:
+        return None
+    w_label = min(traces, key=lambda k: pd.Timedelta(k))
+    stacked = traces[w_label].stack()
+    if stacked.empty:
+        return None
+    t, sensor = stacked.idxmax()
+    return w_label, str(sensor), t, float(stacked.max())
+
+
+def heatmap_table(traces: dict[str, pd.DataFrame]) -> tuple[str, pd.DataFrame] | None:
+    """Month x hour-of-day table of median short-window DeltaT, for long records.
+
+    Only built when the record spans >= 60 days and a window of <= 2 h exists:
+    shorter records have no seasonal story to tell, and a 24 h window has no
+    hour-of-day resolution. On the Freiburg multi-year rooms this panel is where
+    seasonal HVAC behaviour becomes visible — the AIM 3 narrative.
+    """
+    if not traces:
+        return None
+    w_label = min(traces, key=lambda k: pd.Timedelta(k))
+    if pd.Timedelta(w_label) > pd.Timedelta("2h"):
+        return None
+    combined = traces[w_label].median(axis=1).dropna()
+    if combined.empty or combined.index[-1] - combined.index[0] < pd.Timedelta(days=60):
+        return None
+    tbl = (combined.groupby([combined.index.month, combined.index.hour])
+           .median().unstack(level=0))
+    tbl = tbl.reindex(index=range(24), columns=range(1, 13))
+    # 0.1 C logger resolution: anything past 2 decimals is float noise, and on a
+    # near-constant table that noise would otherwise become the whole colour range.
+    return w_label, tbl.round(2)
+
+
+def _draw_series(ax, series: pd.Series, binned: bool, **kw) -> None:
+    """Plot a time series without bridging data holes with a straight line.
+
+    Binned series sit on a common grid where empty bins are NaN, which breaks
+    the line naturally. Unbinned series must be dropna'd first (side-by-side
+    sensors interleave NaN at each other's stamps), so holes are re-broken by
+    blanking the first point after any jump > 5x the median step — one point
+    of ink traded against a line drawn across a months-long gap.
+    """
+    if binned:
+        ax.plot(series.index, series.values, **kw)
+        return
+    seg = series.dropna()
+    if len(seg) > 2:
+        diff = seg.index.to_series().diff()
+        step = diff.median()
+        if pd.notna(step) and step > pd.Timedelta(0):
+            seg = seg.mask((diff > 5 * step).values)
+    ax.plot(seg.index, seg.values, **kw)
+
+
+def make_plot(
+    df: pd.DataFrame,
+    traces: dict[str, pd.DataFrame],
+    limits: dict[str, float],
+    mean_flag: float,
+    baseline: float,
+    out_path: str,
+    humidity: pd.DataFrame | None = None,
+    quiet: bool = False,
+) -> None:
+    ev = worst_event(traces)
+    hm = heatmap_table(traces)
+
+    n_panels = (1 + len(traces)
+                + (1 if humidity is not None else 0)
+                + (1 if ev is not None else 0)
+                + (1 if hm is not None else 0))
+
+    fig, axes = plt.subplots(n_panels, 1, figsize=(13, 3.2 * n_panels))
+    axes = np.atleast_1d(axes)
+    legend_cols = 2 if df.shape[1] <= 8 else 4
+    i = 0
+
+    # --- top panel: raw temperatures (envelope on long records) ---
+    ax0 = axes[i]; i += 1
+    bin_raw = plot_bin(df.index)
+    if bin_raw is not None:
+        lo, hi = df.resample(bin_raw).min(), df.resample(bin_raw).max()
+        mid = df.resample(bin_raw).mean()
+    for s in df.columns:
+        color = ax0._get_lines.get_next_color()
+        if bin_raw is None:
+            _draw_series(ax0, df[s], binned=False, lw=0.6, color=color,
+                         label=str(s))
+        else:
+            ax0.fill_between(lo.index, lo[s].values, hi[s].values,
+                             color=color, alpha=0.22, lw=0, rasterized=True)
+            ax0.plot(mid.index, mid[s].values, lw=0.8, color=color, label=str(s))
+    ax0.axhspan(baseline - 1.5, baseline + 1.5, color="green", alpha=0.08,
+                label=f"{baseline:g} +/- 1.5 C")
+    ax0.axhline(baseline, color="grey", ls="--", lw=0.7)
+    ax0.set_ylabel("Temperature (°C)")
+    ax0.set_title("Room temperature"
+                  + (" (binned min–max envelope + mean)" if bin_raw is not None else ""))
+    ax0.legend(loc="upper right", fontsize=8, ncol=legend_cols)
+
+    # --- one panel per window: DeltaT trace, with that window's limit ---
+    for w_label, trace in traces.items():
+        ax = axes[i]; i += 1
+        ax.sharex(ax0)
+        bin_t = plot_bin(trace.index)
+        plot_df = trace if bin_t is None else trace.resample(bin_t).max()
+        for s in plot_df.columns:
+            _draw_series(ax, plot_df[s], binned=bin_t is not None, lw=0.7,
+                         label=str(s), rasterized=len(plot_df) > 20000)
+        limit = limits.get(w_label)
+        if limit is not None:
+            ax.axhline(limit, color="red", ls="-", lw=1.0,
+                       label=f"limit {limit:g} °C")
+        else:
+            ax.axhline(mean_flag, color="red", ls="--", lw=0.9,
+                       label=f"flag {mean_flag:g} °C")
+        ax.set_ylabel("ΔT (°C)")
+        ax.set_title(f"Sliding-window ΔT — {w_label} window"
+                     + (" (bin max)" if bin_t is not None else ""))
+        ax.legend(loc="upper right", fontsize=8, ncol=legend_cols)
+
+    # --- humidity panel (context only, never analysed) ---
+    if humidity is not None:
+        ax = axes[i]; i += 1
+        ax.sharex(ax0)
+        bin_h = plot_bin(humidity.index)
+        if bin_h is not None:
+            hlo, hhi = humidity.resample(bin_h).min(), humidity.resample(bin_h).max()
+            hmid = humidity.resample(bin_h).mean()
+        for s in humidity.columns:
+            color = ax._get_lines.get_next_color()
+            if bin_h is None:
+                _draw_series(ax, humidity[s], binned=False, lw=0.6, color=color,
+                             label=str(s))
+            else:
+                ax.fill_between(hlo.index, hlo[s].values, hhi[s].values,
+                                color=color, alpha=0.22, lw=0, rasterized=True)
+                ax.plot(hmid.index, hmid[s].values, lw=0.8, color=color, label=str(s))
+        ax.set_ylabel("RH (%)")
+        ax.set_title("Relative humidity (context)")
+        ax.legend(loc="upper right", fontsize=8, ncol=legend_cols)
+
+    # --- zoom on the worst short-window event (own time axis) ---
+    if ev is not None:
+        w_label, sensor, t_end, val = ev
+        w = pd.Timedelta(w_label)
+        ax = axes[i]; i += 1
+        window_view = df.loc[t_end - 3 * w: t_end + 1.5 * w]
+        for s in window_view.columns:
+            seg = window_view[s].dropna()
+            if len(seg):
+                ax.plot(seg.index, seg.values, lw=0.9, label=str(s))
+        ax.axvspan(t_end - w, t_end, color="red", alpha=0.12,
+                   label=f"worst {w_label} window")
+        ax.set_ylabel("Temperature (°C)")
+        ax.set_title(f"Worst event — {sensor}: ΔT({w_label}) = {val:.2f} °C, "
+                     f"window ending {t_end:%Y-%m-%d %H:%M}")
+        ax.legend(loc="upper right", fontsize=8, ncol=legend_cols)
+
+    # --- month x hour heatmap of short-window DeltaT (long records only) ---
+    if hm is not None:
+        w_label, tbl = hm
+        ax = axes[i]; i += 1
+        # Months outside the record are kept (they show what the record does NOT
+        # cover) but masked grey instead of being coloured as data.
+        data = np.ma.masked_invalid(tbl.values)
+        cmap = plt.get_cmap("magma").copy()
+        cmap.set_bad("#dddddd")
+        vmin = float(np.nanmin(tbl.values))
+        vmax = max(float(np.nanmax(tbl.values)), vmin + 0.1)  # >= one resolution step
+        im = ax.imshow(data, aspect="auto", origin="lower", cmap=cmap,
+                       vmin=vmin, vmax=vmax)
+        ax.set_xticks(range(len(tbl.columns)))
+        ax.set_xticklabels(tbl.columns)
+        ax.set_yticks(range(0, 24, 3))
+        ax.set_yticklabels(range(0, 24, 3))
+        ax.set_xlabel("Month")
+        ax.set_ylabel("Hour of day")
+        ax.set_title(f"Median ΔT({w_label}) by month and hour of day")
+        cbar = fig.colorbar(im, ax=ax, pad=0.01, label=f"median ΔT({w_label}) (°C)")
+        cbar.formatter.set_useOffset(False)  # no 1e-15+3e-1 notation
+        cbar.update_ticks()
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+    if not quiet:
+        print(f"  plot saved -> {out_path}")
+
+
+def make_overview(combined: pd.DataFrame, limits: dict[str, float],
+                  out_path: Path, key_col: str) -> None:
+    """One bar chart per window comparing every room/file against the limits.
+
+    The combined CSV answers detailed questions; this figure answers the first
+    one — which rooms are the problem — at a glance, sorted worst first, worst
+    sensor per room where a room holds several.
+    """
+    agg = (combined.groupby([key_col, "window"], sort=False)
+           .agg(dT_max_C=("dT_max_C", "max"), dT_p95_C=("dT_p95_C", "max"))
+           .reset_index())
+    windows = sorted(agg["window"].unique(), key=lambda w: pd.Timedelta(w))
+    if not windows:
+        return
+
+    width = max(8.0, 0.35 * agg[key_col].nunique() + 2)
+    fig, axes = plt.subplots(len(windows), 1,
+                             figsize=(width, 3.4 * len(windows)), squeeze=False)
+
+    for ax, w_label in zip(axes[:, 0], windows):
+        sub = agg[agg["window"] == w_label].sort_values("dT_max_C", ascending=False)
+        x = np.arange(len(sub))
+        ax.bar(x, sub["dT_max_C"], color="steelblue", label="ΔT max")
+        ax.plot(x, sub["dT_p95_C"], "o", color="darkorange", ms=4, label="ΔT p95")
+        limit = limits.get(w_label)
+        if limit is not None:
+            ax.axhline(limit, color="red", ls="--", lw=1.0,
+                       label=f"limit {limit:g} °C")
+        ax.set_xticks(x)
+        ax.set_xticklabels(sub[key_col], rotation=90, fontsize=7)
+        ax.set_ylabel("ΔT (°C)")
+        ax.set_title(f"{w_label} window — worst sensor per {key_col}")
+        ax.legend(fontsize=8)
+
+    fig.tight_layout()
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
+    print(f"overview chart -> {out_path}")
+
+
+# ----------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------
+def parse_limits(specs: list[str] | None) -> dict[str, float]:
+    """['1h=1.0','24h=2.0'] -> {'1h': 1.0, '24h': 2.0}."""
+    limits: dict[str, float] = {}
+    for spec in specs or []:
+        try:
+            window, value = spec.split("=", 1)
+            limits[window.strip()] = float(value)
+        except ValueError:
+            raise SystemExit(f"--limits expects WINDOW=VALUE (e.g. 1h=1.0), got: {spec!r}")
+    return limits
+
+
+def output_stem(paths: list[str]) -> str:
+    """Name outputs after the input, or after the common prefix of a group."""
+    stems = [Path(p).stem for p in paths]
+    if len(stems) == 1:
+        return stems[0]
+    prefix = os.path.commonprefix(stems).rstrip("_-") or "combined"
+    return f"{prefix}_{len(stems)}sensors"
+
+
+# Outputs of this script and of the older RT-analysis_script.py, which would
+# otherwise be re-read as if they were data.
+LEGACY_OUTPUTS = frozenset({
+    "window_delta_T_summary.csv",
+    "sensor_window_delta_T_max.csv",
+    "sliding_window_delta_T.csv",
+    "temperature_humidity_correlation.csv",
+})
+
+# 2019CH1A -> year 2019, room CH1A
+ROOM_RE = re.compile(r"^(?P<year>(?:19|20)\d{2})[ _-]?(?P<room>.+)$")
+
+
+def discover_inputs(folder: Path) -> list[Path]:
+    """Data CSVs beside the script, ignoring this script's own summary outputs."""
+    return sorted(
+        (p for p in folder.iterdir()
+         if p.is_file()
+         and p.suffix.lower() == ".csv"
+         and not p.name.startswith(".")
+         and not p.stem.endswith("_dT_summary")
+         and p.name not in LEGACY_OUTPUTS),
+        key=lambda p: p.name,
+    )
+
+
+def room_key(path: str | Path) -> str:
+    """Room identifier from a filename: '2019CH1A' -> 'CH1A'."""
+    stem = Path(path).stem
+    m = ROOM_RE.match(stem)
+    return m.group("room") if m else stem
+
+
+def file_year(path: str | Path) -> str:
+    """Year from a filename, or '' when the name carries none."""
+    m = ROOM_RE.match(Path(path).stem)
+    return m.group("year") if m else ""
+
+
+def group_by_room(paths: list[Path]) -> dict[str, list[Path]]:
+    """Group files by room, each room's files ordered chronologically."""
+    rooms: dict[str, list[Path]] = {}
+    for p in paths:
+        rooms.setdefault(room_key(p), []).append(p)
+    for key in rooms:
+        rooms[key].sort(key=lambda p: (file_year(p), p.name))
+    return dict(sorted(rooms.items()))
+
+
+CONSOLE_COLS = ["sensor", "window", "dT_max_C", "dT_max_time", "dT_p95_C",
+                "dT_mean_C", "limit_C", "pct_windows_gt_limit", "compliant"]
+QUALITY_COLS = ["sensor", "span_start", "span_end", "coverage_pct", "largest_gap"]
+
+
+def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: str,
+              quiet: bool = False, merge_as: str | None = None) -> pd.DataFrame:
+    """Analyse one group of files together and write its summary + plot.
+
+    A group is one room's sensors (or one room-year file). Files given on the
+    command line form a single group; a bare run groups them by room.
+
+    `merge_as` stacks the files into one continuous series of that name instead of
+    treating each as a separate sensor — that is how a room's years are joined.
+    """
+    if merge_as:
+        df = load_merged(paths, merge_as, time_col=args.time_col)
+    else:
+        df = load_wide(paths, time_col=args.time_col)
+
+    df, dropped_readings = clean_readings(df, args.keep_fault_values, args.valid_range)
+    for col, n in dropped_readings.items():
+        # Always reported, batch or not: silently deleting readings would be worse
+        # than the 100 K DeltaT it prevents.
+        print(f"  ! {col}: blanked {n:,} fault/out-of-range reading(s).")
+
+    humidity = None
+    if args.with_humidity:
+        try:
+            humidity = load_humidity(paths, merge_as=merge_as, time_col=args.time_col)
+        except Exception as exc:
+            print(f"  ! humidity panel skipped: {type(exc).__name__}: {exc}")
+
+    step = infer_step(df.index)
+
+    if not quiet:
+        print(f"Loaded {len(df)} samples x {df.shape[1]} sensors "
+              f"({', '.join(map(str, df.columns))})")
+        print(f"Sampling interval (median): {step}")
+        print(f"Record span: {df.index[0]} -> {df.index[-1]} "
+              f"({df.index[-1] - df.index[0]})")
+        coverage = df.notna().sum()
+        print("Readings per sensor: "
+              + ", ".join(f"{s}={int(n):,}" for s, n in coverage.items()) + "\n")
+
+    summary, traces = analyse(df, args.windows, args.mean_flag, args.limits,
+                              args.gap_tolerance)
+
+    if not quiet and len(summary):
+        print("=== Sliding-window DeltaT summary ===")
+        disp = summary[CONSOLE_COLS].copy()
+        disp["dT_max_time"] = (pd.to_datetime(disp["dT_max_time"])
+                               .dt.strftime("%Y-%m-%d %H:%M").fillna(""))
+        print(disp.to_string(index=False))
+
+        print("\n=== Data quality ===")
+        qual = summary.drop_duplicates("sensor")[QUALITY_COLS].copy()
+        for c in ("span_start", "span_end"):
+            qual[c] = pd.to_datetime(qual[c]).dt.strftime("%Y-%m-%d %H:%M")
+        print(qual.to_string(index=False))
+
+        dropped = int(summary["n_windows_dropped_gap"].sum())
+        if dropped:
+            print(f"\n({dropped:,} window positions discarded for straddling a data gap "
+                  f"wider than {args.gap_tolerance:g}x the window.)")
+
+        if df.shape[1] >= 2 and not args.same_room:
+            print(f"\n(AIM 3 inter-sensor spread skipped: the {df.shape[1]} inputs are "
+                  f"treated as separate rooms. Pass --same-room if they share one room.)")
+        elif args.same_room:
+            spread = inter_sensor_spread(df, step)
+            if len(spread):
+                print(f"\n=== Inter-sensor spread (AIM 3, {df.shape[1]} sensors, one room) ===")
+                print(f"max instantaneous spread : {spread.max():.2f} °C")
+                print(f"mean instantaneous spread: {spread.mean():.2f} °C")
+                print(f"time spread > 1.5 C      : {(spread > 1.5).mean() * 100:.1f} %")
+                print(f"(from {len(spread):,} time bins holding >=2 sensors)")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary_path = out_dir / f"{stem}_dT_summary.csv"
+    summary.to_csv(summary_path, index=False)
+    if not quiet:
+        print(f"\nsummary saved -> {summary_path}")
+
+    plot_path = out_dir / f"{stem}_dT_plot.png"
+    make_plot(df, traces, args.limits, args.mean_flag, args.baseline,
+              str(plot_path), humidity=humidity, quiet=quiet)
+
+    if not quiet and len(summary):
+        print()
+        if args.limits:
+            judged = summary[summary["limit_C"].notna()]
+            bad = judged[judged["compliant"] == False]  # noqa: E712
+            if len(bad):
+                print(f"OVER LIMIT: {len(bad)} sensor/window combination(s):")
+                for _, r in bad.iterrows():
+                    print(f"     {r['sensor']} @ {r['window']}: dT_max {r['dT_max_C']} °C "
+                          f"> limit {r['limit_C']:g} °C "
+                          f"({r['pct_windows_gt_limit']} % of windows over)")
+            elif len(judged):
+                print("OK  all sensor/window combinations within the given limits.")
+        flagged = summary[summary["flag_mean_gt_thr"]]
+        if len(flagged):
+            combos = ", ".join(f"{r['sensor']}@{r['window']}" for _, r in flagged.iterrows())
+            print(f"note: mean DeltaT > {args.mean_flag:g} °C (tentative AIM 3 flag) "
+                  f"for: {combos}")
+        elif not args.limits:
+            print(f"OK  No sensor/window mean DeltaT exceeds {args.mean_flag:g} °C.")
+
+    return summary
+
+
+def _result_bits(summary: pd.DataFrame) -> str:
+    """One-line per-window digest for the batch progress output."""
+    bits = []
+    for _, r in summary.iterrows():
+        b = f"{r['window']}: max {r['dT_max_C']}, p95 {r['dT_p95_C']}"
+        if r["compliant"] is False:
+            b += " [OVER LIMIT]"
+        elif r["flag_mean_gt_thr"]:
+            b += " [FLAG]"
+        bits.append(b)
+    return ", ".join(bits)
+
+
+def run_batch(paths: list[Path], args: argparse.Namespace, out_dir: Path) -> None:
+    """Analyse every file on its own — one file is one room-year — and combine.
+
+    Each file gets results/<stem>/, and every summary row is collected into one
+    table so the whole site can be read at a glance.
+    """
+    print(f"No input given; analysing {len(paths)} file(s) separately "
+          f"(one file = one room-year).\n")
+
+    collected: list[pd.DataFrame] = []
+    failures: list[tuple[Path, Exception]] = []
+
+    for n, path in enumerate(paths, start=1):
+        try:
+            summary = run_group([str(path)], args, out_dir / path.stem, path.stem, quiet=True)
+        except Exception as exc:
+            # One unreadable file must not abandon the rest of the batch.
+            failures.append((path, exc))
+            print(f"[{n}/{len(paths)}] {path.name}: FAILED - {type(exc).__name__}: {exc}")
+            continue
+
+        if summary.empty:
+            # Record shorter than the shortest window: nothing to report, and an
+            # empty line in a 61-file batch reads as a silent failure.
+            print(f"[{n}/{len(paths)}] {path.name}: no usable window (record too short)")
+            continue
+
+        summary.insert(0, "file", path.stem)
+        collected.append(summary)
+        print(f"[{n}/{len(paths)}] {path.name}: {_result_bits(summary)}")
+
+    if collected:
+        combined = pd.concat(collected, ignore_index=True)
+        combined_path = out_dir / "all_files_dT_summary.csv"
+        combined.to_csv(combined_path, index=False)
+        print(f"\ncombined summary ({len(combined)} rows) -> {combined_path}")
+        make_overview(combined, args.limits, out_dir / "all_files_dT_overview.png", "file")
+
+        over = combined[combined["compliant"] == False]  # noqa: E712
+        flagged = combined[combined["flag_mean_gt_thr"]]
+        print(f"{len(collected)} of {len(paths)} file(s) analysed; "
+              f"{len(over)} sensor/window combination(s) over limit, "
+              f"{len(flagged)} over the mean flag {args.mean_flag:g} °C.")
+
+    if failures:
+        print(f"\n{len(failures)} file(s) failed:")
+        for path, exc in failures:
+            print(f"  {path.name}: {type(exc).__name__}: {exc}")
+
+
+def run_by_room(paths: list[Path], args: argparse.Namespace, out_dir: Path) -> None:
+    """One output per room, with that room's yearly files joined into one record."""
+    rooms = group_by_room(paths)
+    print(f"Grouping {len(paths)} file(s) into {len(rooms)} room(s); "
+          f"each room's years are joined into one continuous record.\n")
+
+    collected: list[pd.DataFrame] = []
+    failures: list[tuple[str, Exception]] = []
+
+    for n, (room, files) in enumerate(rooms.items(), start=1):
+        years = [file_year(f) or "?" for f in files]
+        label = f"{room} ({len(files)} file(s): {years[0]}-{years[-1]})"
+        try:
+            summary = run_group([str(f) for f in files], args, out_dir / room, room,
+                                quiet=True, merge_as=room)
+        except Exception as exc:
+            failures.append((room, exc))
+            print(f"[{n}/{len(rooms)}] {label}: FAILED - {type(exc).__name__}: {exc}")
+            continue
+
+        if summary.empty:
+            print(f"[{n}/{len(rooms)}] {label}: no usable window (record too short)")
+            continue
+
+        summary.insert(0, "room", room)
+        # Semicolons, not commas: a comma-joined list forces CSV quoting and reads
+        # as if the years were separate columns.
+        summary.insert(1, "years", ";".join(years))
+        summary.insert(2, "n_files", len(files))
+        collected.append(summary)
+        print(f"[{n}/{len(rooms)}] {label}: {_result_bits(summary)}")
+
+    if collected:
+        combined = pd.concat(collected, ignore_index=True)
+        combined_path = out_dir / "all_rooms_dT_summary.csv"
+        combined.to_csv(combined_path, index=False)
+        print(f"\ncombined summary ({len(combined)} rows) -> {combined_path}")
+        make_overview(combined, args.limits, out_dir / "all_rooms_dT_overview.png", "room")
+
+        over = combined[combined["compliant"] == False]  # noqa: E712
+        flagged = combined[combined["flag_mean_gt_thr"]]
+        print(f"{len(collected)} of {len(rooms)} room(s) analysed; "
+              f"{len(over)} room/window combination(s) over limit, "
+              f"{len(flagged)} over the mean flag {args.mean_flag:g} °C.")
+
+    if failures:
+        print(f"\n{len(failures)} room(s) failed:")
+        for room, exc in failures:
+            print(f"  {room}: {type(exc).__name__}: {exc}")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="WG14 sliding-window DeltaT analysis.")
+    p.add_argument("csv", nargs="*",
+                   help="one or more CSVs: logger export, wide, or long/tidy. Files given "
+                        "together are treated as several sensors of ONE group (see --merge). "
+                        "If omitted, every .csv beside this script is grouped by room and "
+                        "each room's years are joined into one record.")
+    p.add_argument("--merge", action="store_true",
+                   help="treat the given files as ONE room recorded over several periods "
+                        "and join them into a single continuous series.")
+    p.add_argument("--per-file", action="store_true",
+                   help="bare run only: analyse every file on its own (one file = one "
+                        "room-year) instead of grouping the years by room.")
+    p.add_argument("--windows", nargs="+", default=["1h", "24h"],
+                   help="window widths, pandas offset strings (default: 1h 24h)")
+    p.add_argument("--limits", nargs="+", default=None, metavar="WINDOW=degC",
+                   help="per-window compliance limits on DeltaT_max (AIM 2 — vendor "
+                        "tolerances are per timescale), e.g. --limits 1h=1.0 24h=2.0. "
+                        "Windows without a limit fall back to the mean flag.")
+    p.add_argument("--mean-flag", type=float, default=1.5,
+                   help="tentative AIM 3 flag if mean DeltaT exceeds this (C, default 1.5)")
+    p.add_argument("--baseline", type=float, default=23.0,
+                   help="room set-point for the plot band (C, default 23)")
+    p.add_argument("--gap-tolerance", type=float, default=1.5,
+                   help="discard a window whose real span exceeds this multiple of "
+                        "the nominal width (default 1.5; use a large value to disable)")
+    p.add_argument("--same-room", action="store_true",
+                   help="the given sensors sit in ONE room, so report the AIM 3 "
+                        "inter-sensor spread. Off by default: in the Freiburg data one "
+                        "channel is one room, and spread across rooms is meaningless.")
+    p.add_argument("--with-humidity", action="store_true",
+                   help="add a humidity panel to the plot when the logger files carry a "
+                        "humidity column (context only, never analysed)")
+    p.add_argument("--valid-range", nargs=2, type=float, metavar=("MIN", "MAX"),
+                   default=None,
+                   help="blank readings outside this range (C), e.g. --valid-range 5 40")
+    p.add_argument("--keep-fault-values", action="store_true",
+                   help=f"keep the logger's fault codes {FAULT_VALUES} instead of "
+                        f"blanking them (they inflate DeltaT to 100 K)")
+    p.add_argument("--time-col", default="timestamp")
+    p.add_argument("--out-prefix", default=None,
+                   help="prefix for output files (default: input stem)")
+    p.add_argument("--out-dir", default=None,
+                   help="directory for outputs (default: '.', or ./results for a bare run)")
+    args = p.parse_args()
+
+    args.limits = parse_limits(args.limits)
+    for key in args.limits:
+        if key not in args.windows:
+            print(f"  ! limit given for window {key!r} which is not analysed "
+                  f"(windows: {args.windows})")
+
+    script_dir = Path(__file__).resolve().parent
+
+    if args.csv:
+        out_dir = Path(args.out_dir) if args.out_dir else Path(".")
+        merge_as = None
+        if args.merge:
+            # Name the joined record after the room the files share.
+            keys = {room_key(p) for p in args.csv}
+            merge_as = args.out_prefix or (keys.pop() if len(keys) == 1 else "merged")
+        stem = args.out_prefix or merge_as or output_stem(args.csv)
+        run_group(args.csv, args, out_dir, stem, merge_as=merge_as)
+        return
+
+    # Bare run (e.g. the editor's Run button).
+    inputs = discover_inputs(script_dir)
+    if not inputs:
+        raise SystemExit(f"No .csv files found in {script_dir}. Pass a filename explicitly.")
+    out_dir = Path(args.out_dir) if args.out_dir else script_dir / "results"
+    if args.per_file:
+        run_batch(inputs, args, out_dir)
+    else:
+        run_by_room(inputs, args, out_dir)
+
+
+if __name__ == "__main__":
+    main()

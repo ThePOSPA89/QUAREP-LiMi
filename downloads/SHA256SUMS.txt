@@ -1,0 +1,2 @@
+8cb7aa8d1bf805df5747f6f6008fa446a97f95663ec5afe004dce9962a559b35  WG14_Fiji_Plugin_Source.zip
+c246d376f9a45dd563a9f46cf0086be29d379ada215017d2226fb74c9c58e744  WG14_Temperature_Analysis.jar

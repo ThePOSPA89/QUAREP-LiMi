@@ -1,0 +1,161 @@
+"""Numerical and Java-to-Python integration checks; uses synthetic data only."""
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "build" / "matplotlib"))
+import numpy as np
+import pandas as pd
+
+spec = importlib.util.spec_from_file_location("wg14_engine", ROOT / "resources" / "wg14_engine.py")
+engine = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(engine)
+IJ = Path(os.environ.get("WG14_IJ_JAR", str(ROOT.parent / "deps" / "ij-1.54p.jar"))).resolve()
+CLASSPATH = os.pathsep.join([str(ROOT / "dist" / "WG14_Temperature_Analysis.jar"), str(IJ)])
+
+
+def fixture(path, start="2024-01-01", periods=301, offset=0):
+    index = pd.date_range(start, periods=periods, freq="5min")
+    values = 20 + offset + np.arange(periods) / 100
+    pd.DataFrame({"Time": index, "Temperature(C)": values, "Humidity(%)": 45}).to_csv(path, index=False)
+    return path
+
+
+class NumericalChecks(unittest.TestCase):
+    def test_inclusive_endpoints_and_brute_force(self):
+        series = pd.Series(np.arange(25, dtype=float), index=pd.date_range("2024", periods=25, freq="5min"))
+        result, _ = engine.analyse(series.to_frame("room"), ["1h"], 1.5, {"1h": 12.0})
+        row = result.iloc[0]
+        self.assertEqual(row.n_samples, 13)
+        self.assertEqual(row.n_windows, 13)
+        self.assertEqual(row.dT_max_C, 12)
+        self.assertTrue(row.compliant)  # threshold equality is compliant
+        rng = np.random.default_rng(4)
+        series = pd.Series(rng.normal(size=100))
+        actual = engine.window_delta_t(series, 13).dropna().values
+        expected = [max(series.iloc[i:i+13])-min(series.iloc[i:i+13]) for i in range(88)]
+        np.testing.assert_allclose(actual, expected)
+
+    def test_gap_guard(self):
+        index = pd.date_range("2024", periods=40, freq="5min")
+        index = index[:20].append(index[20:] + pd.Timedelta("2d"))
+        data = pd.DataFrame({"room": np.arange(40, dtype=float)}, index=index)
+        result, _ = engine.analyse(data, ["1h"], 1.5)
+        self.assertEqual(result.iloc[0].n_windows_dropped_gap, 12)
+        self.assertEqual(result.iloc[0].n_windows, 16)
+
+    def test_fault_filter_and_range(self):
+        frame = pd.DataFrame({"room": [-40., 60., 20., 41., np.nan]})
+        clean, counts = engine.clean_readings(frame, valid_range=(5, 40))
+        self.assertEqual(counts, {"room": 3})
+        self.assertEqual(clean.room.notna().sum(), 1)
+        kept, _ = engine.clean_readings(frame, keep_faults=True)
+        self.assertEqual(kept.room.notna().sum(), 4)
+
+
+class LauncherChecks(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="wg14 test ü ")
+        self.folder = Path(self.temp.name)
+        self.input1 = fixture(self.folder / "2024CH1A.csv")
+        self.input2 = fixture(self.folder / "2025CH1A.csv", "2025-01-01", offset=1)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def run_plugin(self, mode="compare", inputs=None, **kwargs):
+        out = self.folder / ("results " + str(len(list(self.folder.glob("results*")))))
+        out.mkdir()
+        config = dict(mode=mode, inputs=[str(p) for p in (inputs or [self.input1, self.input2])],
+                      windows=["1h", "24h"], limits=["1h=1.0", "24h=2.0"],
+                      time_col="timestamp", mean_flag=1.5, baseline=23., gap_tolerance=1.5,
+                      valid_range=None, keep_fault_values=False, with_humidity=True, same_room=False)
+        config.update(kwargs)
+        (out / "wg14_run.json").write_text(json.dumps(config), encoding="utf-8")
+        process = subprocess.run(["java", "-Djava.awt.headless=true", "-cp", CLASSPATH,
+                                  "WG14_Temperature_Analysis", "--run", sys.executable, str(out)],
+                                 text=True, capture_output=True, timeout=90)
+        log = (out / "run.log").read_text(encoding="utf-8")
+        self.assertNotIn("Exception in thread", process.stderr)
+        manifest = json.loads((out / "manifest.json").read_text()) if (out / "manifest.json").exists() else None
+        return process.returncode, manifest, out, log
+
+    def test_compare_matches_original_engine(self):
+        code, manifest, out, log = self.run_plugin()
+        self.assertEqual(code, 0, log)
+        self.assertEqual(manifest["status"], "completed")
+        actual = pd.read_csv(out / "all_groups_dT_summary.csv")
+        frame, _ = engine.clean_readings(engine.load_wide([self.input1, self.input2]))
+        expected, _ = engine.analyse(frame, ["1h", "24h"], 1.5, {"1h": 1., "24h": 2.})
+        for column in ("sensor", "window", "n_samples", "n_windows", "dT_max_C", "compliant"):
+            self.assertEqual(actual[column].tolist(), expected[column].tolist(), column)
+        self.assertTrue((out / "all_groups_dT_overview.png").is_file())
+        self.assertEqual(len(list(out.glob("*/*_dT_plot.png"))), 1)
+
+    def test_all_grouping_modes(self):
+        for mode, count in [("merge", 1), ("per_file", 2), ("by_room", 1)]:
+            with self.subTest(mode=mode):
+                code, manifest, out, log = self.run_plugin(mode=mode)
+                self.assertEqual(code, 0, log)
+                self.assertEqual(len(manifest["jobs"]), count)
+                if mode in ("merge", "by_room"):
+                    summary = pd.read_csv(out / "all_groups_dT_summary.csv")
+                    self.assertTrue((summary.sensor == "CH1A").all())
+                    self.assertTrue((summary.n_windows_dropped_gap > 0).all())
+
+    def test_same_room_spread(self):
+        second = fixture(self.folder / "sensor B.csv", offset=1)
+        code, manifest, out, log = self.run_plugin(inputs=[self.input1, second], same_room=True)
+        self.assertEqual(code, 0, log)
+        spread_path = next(out.glob("*/inter_sensor_spread.csv"))
+        spread = pd.read_csv(spread_path)
+        np.testing.assert_allclose(spread.spread_C, 1)
+
+    def test_failure_keeps_good_file(self):
+        bad = self.folder / "bad.csv"
+        bad.write_text("wrong,columns\n1,2\n")
+        code, manifest, out, log = self.run_plugin(mode="per_file", inputs=[self.input1, bad])
+        self.assertEqual(code, 2, log)
+        self.assertEqual([job["status"] for job in manifest["jobs"]], ["ok", "failed"])
+        self.assertTrue((out / "all_groups_dT_summary.csv").exists())
+
+    def test_short_record_and_mixed_skips(self):
+        short = fixture(self.folder / "short.csv", periods=6)
+        code, manifest, out, log = self.run_plugin(inputs=[short])
+        self.assertEqual(code, 3, log)
+        self.assertEqual(manifest["status"], "no_valid_windows")
+        code, manifest, out, log = self.run_plugin(mode="per_file", inputs=[self.input1, short])
+        self.assertEqual(code, 4, log)
+        self.assertEqual(manifest["status"], "completed_with_skips")
+
+    def test_invalid_parameters(self):
+        for change in [dict(windows=["0h"]), dict(limits=["12h=1"]), dict(valid_range=[40, 5])]:
+            with self.subTest(change=change):
+                code, manifest, out, log = self.run_plugin(**change)
+                self.assertEqual(code, 1, log)
+                self.assertIn("ValueError", log)
+
+    def test_wide_and_tidy_inputs(self):
+        index = pd.date_range("2024", periods=301, freq="5min")
+        wide = self.folder / "wide.csv"
+        pd.DataFrame({"timestamp": index, "A": 20 + np.arange(301)/100,
+                      "B": 21 + np.arange(301)/100}).to_csv(wide, index=False)
+        tidy = self.folder / "tidy.csv"
+        pd.DataFrame({"timestamp": list(index) * 2, "sensor_id": ["A"] * 301 + ["B"] * 301,
+                      "temperature_C": list(20 + np.arange(301)/100) + list(21 + np.arange(301)/100)}).to_csv(tidy, index=False)
+        for path in [wide, tidy]:
+            with self.subTest(format=path.name):
+                code, manifest, out, log = self.run_plugin(inputs=[path], with_humidity=False)
+                self.assertEqual(code, 0, log)
+                summary = pd.read_csv(out / "all_groups_dT_summary.csv")
+                self.assertEqual(set(summary.sensor), {"A", "B"})
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
