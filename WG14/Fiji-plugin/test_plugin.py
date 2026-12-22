@@ -28,6 +28,16 @@ def fixture(path, start="2024-01-01", periods=301, offset=0):
 
 
 class NumericalChecks(unittest.TestCase):
+    def test_measurement_names(self):
+        self.assertEqual(engine.measurement_label("2022CH1A", {"sensor_position": "Microscope table"}, True),
+                         "CH1A — Microscope table")
+        self.assertEqual(engine.measurement_label("2022CH1A", {"sensor_position": "Inside incubator"}, False),
+                         "2022CH1A — Inside incubator")
+        self.assertEqual(engine.measurement_tag(["CH1A — Microscope stage / sample vicinity"]),
+                         "CH1A_Microscope_stage_sample_vicinity")
+        self.assertEqual(engine.measurement_tag(["CH1A — Not specified"]), "CH1A_Not_specified")
+        self.assertLessEqual(len(engine.measurement_tag(["CH1A — " + "x" * 300])), 160)
+
     def test_severity_boundaries(self):
         self.assertEqual(engine.severity_counts(pd.Series([0., .8, .9, 1., 1.1]), 1.),
                          ("High", 2, 2, 1))
@@ -166,7 +176,8 @@ class LauncherChecks(unittest.TestCase):
             warning_fraction=0.75, valid_range=[5, 40],
             single_csv_position=dict(sensor_position="Microscope table", position_notes="10 cm above table"))
         self.assertEqual(code, 0, log)
-        self.assertEqual(manifest["pdf_report"], "WG14_Room_Temperature_Report.pdf")
+        self.assertEqual(manifest["pdf_report"], "WG14_CH1A_Microscope_table_Report.pdf")
+        self.assertTrue((out / manifest["jobs"][0]["output_directory"] / "CH1A_Microscope_table_dT_plot.png").is_file())
         self.assertFalse((out / "all_groups_dT_overview.png").exists())
         self.assertEqual(len(list(out.glob("*/*_dT_plot.png"))), 1)
         self.assertTrue((out / "all_groups_input_data_quality.csv").is_file())
@@ -184,6 +195,9 @@ class LauncherChecks(unittest.TestCase):
         if shutil.which("pdftotext"):
             extracted = subprocess.check_output(["pdftotext", str(report), "-"], text=True)
             self.assertNotIn("Comparison overview", extracted)
+            self.assertNotIn("Fixed elapsed-time sliding windows | Development report", extracted)
+            self.assertIn("CH1A", extracted)
+            self.assertIn("Microscope table", extracted)
             self.assertIn("Detailed measurement figure", extracted)
             for label in ("Room temperature analysis", "Microscope table", "No limit supplied",
                           "Source data quality", "Reproducibility"):
