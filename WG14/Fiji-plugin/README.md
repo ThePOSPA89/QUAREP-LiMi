@@ -67,7 +67,7 @@ plot baseline `23 C`, minimum coverage 95%, maximum gap 3 inferred sample steps.
 baseline band is a visual reference, not a vendor compliance test.
 
 **Optional period selection:** Enter a start and/or end as `YYYY-MM-DD` or
-`DD.MM.YYYY`, optionally followed by `HH:MM[:SS]` (e.g. `31.07.2025 18:00`), using the same clock as the logger. An end date without
+`DD.MM.YYYY` or `YYYY.MM.DD.` (with optional trailing dot), optionally followed by `HH:MM[:SS]` (e.g. `31.07.2025 18:00`), using the same clock as the logger. An end date without
 an explicit time (or with `24:00`) includes the whole day, excluding the next midnight. Leave both blank for the whole record.
 By default only detailed temperature, DeltaT, humidity, worst-event and heatmap
 plots are restricted; the summary CSV, overview chart and same-room spread use
