@@ -1,4 +1,4 @@
-WG14 1.2.2-dev - automated software validation
+WG14 1.3.0-dev - automated software validation
 Headless Java/Python tests with synthetic input; not a Fiji GUI or scientific validation.
 test_all_grouping_modes (__main__.LauncherChecks.test_all_grouping_modes) ... ok
 test_compare_matches_fixed_time_engine (__main__.LauncherChecks.test_compare_matches_fixed_time_engine) ... ok
@@ -8,6 +8,7 @@ test_period_date_only_and_empty (__main__.LauncherChecks.test_period_date_only_a
 test_period_formats (__main__.LauncherChecks.test_period_formats) ... ok
 test_period_same_room_spread (__main__.LauncherChecks.test_period_same_room_spread) ... ok
 test_period_selection (__main__.LauncherChecks.test_period_selection) ... ok
+test_quality_report_and_day_scan (__main__.LauncherChecks.test_quality_report_and_day_scan) ... ok
 test_same_room_spread (__main__.LauncherChecks.test_same_room_spread) ... ok
 test_short_record_and_mixed_skips (__main__.LauncherChecks.test_short_record_and_mixed_skips) ... ok
 test_wide_and_tidy_inputs (__main__.LauncherChecks.test_wide_and_tidy_inputs) ... ok
@@ -19,6 +20,6 @@ test_irregular_sampling_brute_force (__main__.NumericalChecks.test_irregular_sam
 test_missing_data_never_extend_window (__main__.NumericalChecks.test_missing_data_never_extend_window) ... ok
 
 ----------------------------------------------------------------------
-Ran 17 tests in 27.515s
+Ran 18 tests in 25.052s
 
 OK
