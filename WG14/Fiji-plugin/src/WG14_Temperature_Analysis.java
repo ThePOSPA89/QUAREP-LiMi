@@ -40,6 +40,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             settings.addStringField("Timestamp column", "timestamp", 24);
             settings.addStringField("Period start (optional)", "", 24);
             settings.addStringField("Period end (optional)", "", 24);
+            settings.addCheckbox("Choose start/end days from selected CSV files", false);
             settings.addCheckbox("Restrict statistical analysis to selected period too", false);
             settings.addNumericField("Mean flag threshold (C; tentative)", 1.5, 2);
             settings.addNumericField("Plot baseline (C)", 23.0, 2);
@@ -51,7 +52,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             settings.addCheckbox("Sensors are co-located in ONE room (compare mode only)", false);
             settings.addCheckbox("Open combined summary in ImageJ", true);
             settings.addCheckbox("Open overview chart in ImageJ", true);
-            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nDates: YYYY-MM-DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS].\nBlank bounds use the full record; date-only end or 24:00 includes the whole day.\nBy default the period affects detailed plots only, not the summary or overview.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
+            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nDates: YYYY-MM-DD, YYYY/MM/DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS].\nChoose CSV days to open a date picker after this dialog.\nBlank bounds use the full record; date-only end or 24:00 includes the whole day.\nBy default the period affects detailed plots only, not the summary or overview.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
             settings.showDialog();
             if (settings.wasCanceled()) return;
             String python = settings.getNextString().trim();
@@ -62,6 +63,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             double mean = settings.getNextNumber(), baseline = settings.getNextNumber();
             double coverage = settings.getNextNumber() / 100.0, maxGap = settings.getNextNumber();
             List<String> range = tokens(settings.getNextString());
+            boolean chooseDays = settings.getNextBoolean();
             boolean restrictAnalysis = settings.getNextBoolean();
             boolean keepFaults = settings.getNextBoolean(), humidity = settings.getNextBoolean(), sameRoom = settings.getNextBoolean();
             boolean openSummary = settings.getNextBoolean(), openChart = settings.getNextBoolean();
@@ -76,6 +78,11 @@ public class WG14_Temperature_Analysis implements PlugIn {
                 bounds = Arrays.asList(low, high);
             }
             if (sameRoom && mode != 0) throw new IllegalArgumentException("Same-room sensor spread is available in Compare mode. Merging files creates one continuous sensor record.");
+            if (chooseDays) {
+                String[] chosen = choosePeriodDays(python, timeCol, inputs, periodStart, periodEnd);
+                if (chosen == null) return;
+                periodStart = chosen[0]; periodEnd = chosen[1];
+            }
             File parent = chooseDirectory("Choose parent folder for WG14 results", inputs.get(0).getParentFile());
             if (parent == null) return;
             Path runDir = Files.createTempDirectory(parent.toPath(), "WG14_" + new SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date()) + "_");
@@ -92,6 +99,69 @@ public class WG14_Temperature_Analysis implements PlugIn {
             Prefs.set("wg14.python", python);
             launch(python, runDir, openSummary, openChart);
         } catch (Exception ex) { IJ.error(TITLE, ex.getClass().getSimpleName() + ": " + ex.getMessage()); }
+    }
+
+    /** Read actual calendar days with the bundled Python parser, not a second CSV parser. */
+    static String[] choosePeriodDays(String python, String timeCol, List<File> inputs,
+                                     String manualStart, String manualEnd) throws Exception {
+        Path tmp = Files.createTempDirectory("wg14-days-");
+        try {
+            Map<String,Object> request = new LinkedHashMap<String,Object>();
+            List<String> paths = new ArrayList<String>();
+            for (File file : inputs) paths.add(file.getCanonicalPath());
+            request.put("inputs", paths); request.put("time_col", timeCol); request.put("scan_days_only", true);
+            Files.write(tmp.resolve("wg14_run.json"), json(request).getBytes(StandardCharsets.UTF_8));
+            // Run on a worker; the modal status dialog keeps Swing responsive.
+            final JDialog progress = new JDialog(IJ.getInstance(), "Reading CSV dates", true);
+            JPanel content = new JPanel(); content.setBorder(BorderFactory.createEmptyBorder(15,15,15,15));
+            content.add(new JLabel("Reading available recording days..."));
+            progress.setContentPane(content); progress.setDefaultCloseOperation(JDialog.DO_NOTHING_ON_CLOSE);
+            progress.pack(); progress.setLocationRelativeTo(IJ.getInstance());
+            final AtomicBoolean cancel = new AtomicBoolean(false);
+            JButton stop = new JButton("Cancel"); stop.addActionListener(e -> {cancel.set(true); stop.setEnabled(false);});
+            content.add(stop); progress.pack();
+            SwingWorker<Integer,Void> worker = new SwingWorker<Integer,Void>() {
+                protected Integer doInBackground() throws Exception { return execute(python, tmp, cancel, false); }
+                protected void done() { progress.dispose(); }
+            };
+            // Queue startup on the EDT so a fast result cannot dispose before show.
+            SwingUtilities.invokeLater(() -> worker.execute());
+            progress.setVisible(true);
+            int code = worker.get();
+            if (code == 130) return null;
+            Path daysFile = tmp.resolve("available_days.txt");
+            if (code != 0 || !Files.isRegularFile(daysFile)) {
+                String log = Files.exists(tmp.resolve("run.log")) ?
+                    new String(Files.readAllBytes(tmp.resolve("run.log")), StandardCharsets.UTF_8) : "";
+                IJ.showMessage(TITLE, "No available days could be read. Use manual dates.\n" + log);
+                return new String[]{manualStart, manualEnd};
+            }
+            List<String> days = Files.readAllLines(daysFile, StandardCharsets.UTF_8);
+            days.removeIf(d -> !d.matches("\\d{4}-\\d{2}-\\d{2}"));
+            days.add(0, "(Full record / manual date)");
+            String[] options = days.toArray(new String[0]);
+            GenericDialog picker = new GenericDialog(TITLE + " - Recording days");
+            picker.addMessage("Available days across the selected CSV files (union, not every day is necessarily complete).");
+            picker.addChoice("Start day", options, options[0]);
+            picker.addChoice("End day", options, options[0]);
+            picker.addStringField("Start time (optional HH:MM[:SS])", "", 12);
+            picker.addStringField("End time (optional HH:MM[:SS])", "", 12);
+            picker.addMessage("A selected day replaces its manual bound. Blank time means the whole day.\nUnselected days retain manual bounds from the previous dialog.");
+            picker.showDialog();
+            if (picker.wasCanceled()) return null;
+            int lo = picker.getNextChoiceIndex(), hi = picker.getNextChoiceIndex();
+            String startTime = picker.getNextString().trim(), endTime = picker.getNextString().trim();
+            if ((lo == 0 && !startTime.isEmpty()) || (hi == 0 && !endTime.isEmpty()))
+                throw new IllegalArgumentException("Select a day before entering a time in the day picker.");
+            return new String[]{
+                lo == 0 ? manualStart : options[lo] + (startTime.isEmpty() ? "" : " " + startTime),
+                hi == 0 ? manualEnd : options[hi] + (endTime.isEmpty() ? "" : " " + endTime)
+            };
+        } finally {
+            try (java.util.stream.Stream<Path> files = Files.walk(tmp)) {
+                files.sorted(Comparator.reverseOrder()).forEach(p -> {try { Files.deleteIfExists(p); } catch (IOException ignored) {}});
+            }
+        }
     }
 
     static List<String> tokens(String input) {
@@ -152,6 +222,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
                     int code = get();
                     if (code == 130) { IJ.showMessage(TITLE, "Analysis cancelled. Partial results and run.log are in:\n" + runDir); return; }
                     if (openSummary && Files.exists(runDir.resolve("all_groups_dT_summary.csv"))) IJ.open(runDir.resolve("all_groups_dT_summary.csv").toString());
+                    if (Files.exists(runDir.resolve("all_groups_input_data_quality.csv"))) IJ.open(runDir.resolve("all_groups_input_data_quality.csv").toString());
                     if (openChart && Files.exists(runDir.resolve("all_groups_dT_overview.png"))) IJ.open(runDir.resolve("all_groups_dT_overview.png").toString());
                     String status = code == 0 ? "Analysis completed." : code == 2 ? "One or more groups failed. Review manifest.json and run.log." :
                         code == 3 ? "No valid analysis windows. Review record lengths, sampling intervals and gaps." :
