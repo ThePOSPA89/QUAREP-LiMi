@@ -78,7 +78,7 @@ def main(config_path):
     paths, args = validate(config)
     out = config_path.parent
     manifest = {
-        "plugin_version": "1.2.0-dev",
+        "plugin_version": "1.2.1-dev",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "versions": {"python": platform.python_version(), "numpy": np.__version__,
                      "pandas": pd.__version__, "matplotlib": matplotlib.__version__},
