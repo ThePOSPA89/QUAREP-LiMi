@@ -811,20 +811,24 @@ def period_bounds(start=None, end=None):
         field = "Period end" if is_end else "Period start"
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
-        error = (f"{field}: invalid value {value!r}. Use YYYY-MM-DD or DD.MM.YYYY, "
+        error = (f"{field}: invalid value {value!r}. Use YYYY-MM-DD, DD.MM.YYYY or YYYY.MM.DD.,  "
                  "optionally followed by HH:MM[:SS]. Example: 2025-07-31 18:00. "
                  "For the entire last day, enter the date only.")
         if not isinstance(value, str):
             raise ValueError(error)
         match = re.fullmatch(
-            r"(?P<date>\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\.\d{1,2}\.\d{4})"
+            r"(?P<date>\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\.\d{1,2}\.\d{4}\.?|\d{4}\.\d{1,2}\.\d{1,2}\.?)"
             r"(?:(?:\s+|T|,\s*)(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?)?",
             value.strip())
         if not match:
             raise ValueError(error)
-        date = match["date"]
+        date = match["date"].rstrip(".")
         if "." in date:
-            day, month, year = map(int, date.split("."))
+            parts = date.split(".")
+            if len(parts[0]) == 4:
+                year, month, day = map(int, parts)
+            else:
+                day, month, year = map(int, parts)
         else:
             year, month, day = map(int, date.split("-"))
         try:
@@ -1166,8 +1170,8 @@ def main() -> None:
     p.add_argument("--keep-fault-values", action="store_true",
                    help=f"keep the logger's fault codes {FAULT_VALUES} instead of "
                         f"blanking them (they inflate DeltaT to 100 K)")
-    p.add_argument("--period-start", default=None, help="YYYY-MM-DD or DD.MM.YYYY, optionally HH:MM[:SS]")
-    p.add_argument("--period-end", default=None, help="YYYY-MM-DD or DD.MM.YYYY, optionally HH:MM[:SS]")
+    p.add_argument("--period-start", default=None, help="YYYY-MM-DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS]")
+    p.add_argument("--period-end", default=None, help="YYYY-MM-DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS]")
     p.add_argument("--restrict-analysis", action="store_true", help="apply the selected period to statistics as well as plots")
     p.add_argument("--time-col", default="timestamp")
     p.add_argument("--out-prefix", default=None,
