@@ -155,6 +155,10 @@ class LauncherChecks(unittest.TestCase):
             self.assertEqual(actual[column].tolist(), expected[column].tolist(), column)
         self.assertTrue((out / "all_groups_dT_overview.png").is_file())
         self.assertEqual(len(list(out.glob("*/*_dT_plot.png"))), 1)
+        import shutil
+        if shutil.which("pdftotext"):
+            extracted = subprocess.check_output(["pdftotext", str(out / manifest["pdf_report"]), "-"], text=True)
+            self.assertIn("Comparison overview", extracted)
 
     def test_pdf_report_and_severity(self):
         code, manifest, out, log = self.run_plugin(inputs=[self.input1],
@@ -163,6 +167,9 @@ class LauncherChecks(unittest.TestCase):
             single_csv_position=dict(sensor_position="Microscope table", position_notes="10 cm above table"))
         self.assertEqual(code, 0, log)
         self.assertEqual(manifest["pdf_report"], "WG14_Room_Temperature_Report.pdf")
+        self.assertFalse((out / "all_groups_dT_overview.png").exists())
+        self.assertEqual(len(list(out.glob("*/*_dT_plot.png"))), 1)
+        self.assertTrue((out / "all_groups_input_data_quality.csv").is_file())
         report = out / manifest["pdf_report"]
         data = report.read_bytes()
         self.assertTrue(data.startswith(b"%PDF-"))
@@ -176,6 +183,8 @@ class LauncherChecks(unittest.TestCase):
         shutil.copy2(report, ROOT / "build" / "validation_report.pdf")
         if shutil.which("pdftotext"):
             extracted = subprocess.check_output(["pdftotext", str(report), "-"], text=True)
+            self.assertNotIn("Comparison overview", extracted)
+            self.assertIn("Detailed measurement figure", extracted)
             for label in ("Room temperature analysis", "Microscope table", "No limit supplied",
                           "Source data quality", "Reproducibility"):
                 self.assertIn(label, extracted)
