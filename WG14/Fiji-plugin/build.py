@@ -17,7 +17,7 @@ subprocess.run(compiler + ["-source", "8", "-target", "8", "-cp", str(ij), "-d",
 destination = root / "dist" / "WG14_Temperature_Analysis.jar"
 destination.parent.mkdir(exist_ok=True)
 with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as jar:
-    jar.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nImplementation-Version: 1.5.1-dev\n\n")
+    jar.writestr("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\nImplementation-Version: 1.5.2-dev\n\n")
     for file in sorted(classes.glob("*.class")):
         jar.write(file, file.name)
     for file in sorted((root / "resources").iterdir()):
