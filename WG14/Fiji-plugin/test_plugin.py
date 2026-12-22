@@ -28,6 +28,17 @@ def fixture(path, start="2024-01-01", periods=301, offset=0):
 
 
 class NumericalChecks(unittest.TestCase):
+    def test_severity_boundaries(self):
+        self.assertEqual(engine.severity_counts(pd.Series([0., .8, .9, 1., 1.1]), 1.),
+                         ("High", 2, 2, 1))
+        self.assertEqual(engine.severity_counts(pd.Series([.8]), 1.), ("OK", 1, 0, 0))
+        self.assertEqual(engine.severity_counts(pd.Series([1.]), 1.), ("Medium", 0, 1, 0))
+        self.assertEqual(engine.severity_counts(pd.Series([1.0001]), 1.), ("High", 0, 0, 1))
+        self.assertEqual(engine.severity_counts(pd.Series([0., .1]), 0.), ("High", 1, 0, 1))
+        self.assertEqual(engine.severity_counts(pd.Series([.7]), None), ("No limit supplied", None, None, None))
+        self.assertEqual(engine.severity_counts(pd.Series([], dtype=float), 1.), ("Not assessable", None, None, None))
+
+
     def test_inclusive_endpoints_and_brute_force(self):
         series = pd.Series(np.arange(25, dtype=float), index=pd.date_range("2024", periods=25, freq="5min"))
         result, _ = engine.analyse(series.to_frame("room"), ["1h"], 1.5, {"1h": 12.0})
@@ -144,6 +155,28 @@ class LauncherChecks(unittest.TestCase):
             self.assertEqual(actual[column].tolist(), expected[column].tolist(), column)
         self.assertTrue((out / "all_groups_dT_overview.png").is_file())
         self.assertEqual(len(list(out.glob("*/*_dT_plot.png"))), 1)
+
+    def test_pdf_report_and_severity(self):
+        code, manifest, out, log = self.run_plugin(inputs=[self.input1],
+            windows=["1h", "12h", "24h"], limits=["1h=0.15", "12h=1.5"],
+            warning_fraction=0.75, valid_range=[5, 40],
+            single_csv_position=dict(sensor_position="Microscope table", position_notes="10 cm above table"))
+        self.assertEqual(code, 0, log)
+        self.assertEqual(manifest["pdf_report"], "WG14_Room_Temperature_Report.pdf")
+        report = out / manifest["pdf_report"]
+        data = report.read_bytes()
+        self.assertTrue(data.startswith(b"%PDF-"))
+        self.assertTrue(data.rstrip().endswith(b"%%EOF"))
+        self.assertGreater(len(data), 10000)
+        self.assertGreaterEqual(data.count(b"/Type /Page\n"), 3)
+        rows = pd.read_csv(out / "all_groups_dT_summary.csv").set_index("window")
+        self.assertEqual(rows.loc["1h", "severity"], "Medium")
+        self.assertEqual(rows.loc["12h", "severity"], "Medium")
+        self.assertEqual(rows.loc["24h", "severity"], "No limit supplied")
+        for w in ["1h", "12h"]:
+            r = rows.loc[w]
+            self.assertEqual(r.n_windows_ok + r.n_windows_medium + r.n_windows_high, r.n_windows)
+        self.assertTrue(pd.isna(rows.loc["24h", "n_windows_ok"]))
 
     def test_detailed_plot_selection(self):
         code, manifest, out, log = self.run_plugin(mode="per_file")
