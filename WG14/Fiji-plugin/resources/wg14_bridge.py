@@ -166,7 +166,7 @@ def main(config_path):
         single_position = {"sensor_position": position.strip(), "position_notes": notes.strip()}
     out = config_path.parent
     manifest = {
-        "plugin_version": "1.5.0-dev",
+        "plugin_version": "1.5.1-dev",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "versions": {"python": platform.python_version(), "numpy": np.__version__,
                      "pandas": pd.__version__, "matplotlib": matplotlib.__version__},
@@ -243,10 +243,14 @@ def main(config_path):
         if tables:
             pd.concat(tables, ignore_index=True).to_csv(out / ("all_groups_" + filename), index=False)
     combined = pd.DataFrame()
+    # A single input is a measurement, not a comparison. Remove any stale
+    # overview if this bridge is rerun in an existing results directory.
+    if len(paths) == 1:
+        (out / "all_groups_dT_overview.png").unlink(missing_ok=True)
     if collected:
         combined = pd.concat(collected, ignore_index=True)
         combined.to_csv(out / "all_groups_dT_summary.csv", index=False)
-        if combined["dT_max_C"].notna().any():
+        if len(paths) > 1 and combined["dT_max_C"].notna().any():
             engine.make_overview(combined, args.limits, out / "all_groups_dT_overview.png", "group")
     failed = sum(job["status"] == "failed" for job in manifest["jobs"])
     usable = sum(job["status"] == "ok" for job in manifest["jobs"])

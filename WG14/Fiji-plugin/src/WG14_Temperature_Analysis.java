@@ -70,9 +70,9 @@ public class WG14_Temperature_Analysis implements PlugIn {
                 new String[]{"First plot (default)", "All plots", "Do not open"}, "First plot (default)");
             settings.addCheckbox("Open combined summary in ImageJ", false);
             settings.addCheckbox("Open data quality report in ImageJ", false);
-            settings.addCheckbox("Open overview chart in ImageJ", false);
+            if (!singleCsv) settings.addCheckbox("Open overview chart in ImageJ", false);
             settings.addCheckbox("Open PDF report after analysis", false);
-            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nDates: YYYY-MM-DD, YYYY/MM/DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS].\nChoose CSV days to open a date picker after this dialog.\nBlank bounds use the full record; date-only end or 24:00 includes the whole day.\nBy default the period affects detailed plots only, not the summary or overview.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
+            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nDates: YYYY-MM-DD, YYYY/MM/DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS].\nChoose CSV days to open a date picker after this dialog.\nBlank bounds use the full record; date-only end or 24:00 includes the whole day.\nBy default the period affects detailed plots only, not the summary. Comparison overview is available for multiple CSV files.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
             settings.showDialog();
             if (settings.wasCanceled()) return;
             String python = settings.getNextString().trim();
@@ -91,7 +91,8 @@ public class WG14_Temperature_Analysis implements PlugIn {
             boolean recordPositions = !singleCsv && settings.getNextBoolean();
             boolean keepFaults = settings.getNextBoolean(), humidity = settings.getNextBoolean(), sameRoom = settings.getNextBoolean();
             int detailedPlotMode = settings.getNextChoiceIndex();
-            boolean openSummary = settings.getNextBoolean(), openQuality = settings.getNextBoolean(), openChart = settings.getNextBoolean();
+            boolean openSummary = settings.getNextBoolean(), openQuality = settings.getNextBoolean();
+            boolean openChart = !singleCsv && settings.getNextBoolean();
             boolean openPdf = settings.getNextBoolean();
             if (python.isEmpty() || timeCol.isEmpty() || windows.isEmpty()) throw new IllegalArgumentException("Python executable, timestamp column and windows are required.");
             if (!Double.isFinite(warningFraction) || warningFraction <= 0 || warningFraction >= 1) throw new IllegalArgumentException("Warning percentage must be between 0 and 100 (exclusive).");
