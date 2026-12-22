@@ -1,4 +1,5 @@
 """Fiji bridge for WG14 fixed elapsed-time analysis."""
+import base64
 import hashlib
 import json
 import platform
@@ -72,6 +73,53 @@ def plan_jobs(paths, mode):
     return [(room, files, room) for room, files in engine.group_by_room(paths).items()]
 
 
+def scan_sensors(config, destination):
+    """Enumerate actual analysis series with the identical loader/grouping rules."""
+    paths = [Path(p).resolve(strict=True) for p in config["inputs"]]
+    records = []
+    def encode(value):
+        return base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+    for number, (name, files, merge_as) in enumerate(plan_jobs(paths, config["mode"]), 1):
+        try:
+            frame = (engine.load_merged(files, merge_as, time_col=config["time_col"])
+                     if merge_as else engine.load_wide(files, time_col=config["time_col"]))
+            for sensor in frame.columns:
+                sources = frame.attrs.get("sensor_sources", {}).get(str(sensor), [str(p) for p in files])
+                records.append("\t".join([str(number), encode(name), encode(sensor),
+                                          encode("; ".join(sources))]))
+        except Exception as exc:
+            print(f"  ! Could not identify sensors in {name}: {exc}")
+    (destination / "available_sensors.txt").write_text(
+        "".join(row + "\n" for row in records), encoding="utf-8")
+    print(f"Found {len(records)} analysis sensors.")
+    return 0 if records else 3
+
+
+def validate_positions(config, jobs):
+    positions = {}
+    raw = config.get("sensor_positions", [])
+    if not isinstance(raw, list):
+        raise ValueError("sensor_positions must be a list.")
+    for item in raw:
+        if not isinstance(item, dict):
+            raise ValueError("Each sensor position must be an object.")
+        group = item.get("group_number")
+        sensor = item.get("sensor")
+        position = item.get("sensor_position")
+        notes = item.get("position_notes", "")
+        if type(group) is not int or not 1 <= group <= len(jobs):
+            raise ValueError("Invalid sensor position group number.")
+        if not isinstance(sensor, str) or not sensor or not isinstance(position, str) or not position.strip() or not isinstance(notes, str):
+            raise ValueError("Invalid sensor position metadata.")
+        if position == "Other (describe)" and not notes.strip():
+            raise ValueError("Please describe the Other sensor position.")
+        assigned = positions.setdefault(group, {})
+        if sensor in assigned:
+            raise ValueError(f"Duplicate metadata for group {group}, sensor {sensor}.")
+        assigned[sensor] = {"sensor_position": position.strip(), "position_notes": notes.strip()}
+    return positions
+
+
 def scan_days(config, destination):
     """Use the same CSV and timestamp parser as the analysis; return dates only."""
     days = set()
@@ -96,10 +144,14 @@ def main(config_path):
     config = json.loads(config_path.read_text(encoding="utf-8"))
     if config.get("scan_days_only") is True:
         return scan_days(config, config_path.parent)
+    if config.get("scan_sensors_only") is True:
+        return scan_sensors(config, config_path.parent)
     paths, args = validate(config)
+    jobs = plan_jobs(paths, args.mode)
+    positions = validate_positions(config, jobs)
     out = config_path.parent
     manifest = {
-        "plugin_version": "1.3.0-dev",
+        "plugin_version": "1.4.0-dev",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "versions": {"python": platform.python_version(), "numpy": np.__version__,
                      "pandas": pd.__version__, "matplotlib": matplotlib.__version__},
@@ -118,7 +170,6 @@ def main(config_path):
 
     save_manifest()
     collected = []
-    jobs = plan_jobs(paths, args.mode)
     for number, (name, files, merge_as) in enumerate(jobs, 1):
         # Prefix with an index: names can collide across directories and filesystems.
         safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in name)[:100] or "group"
@@ -128,7 +179,8 @@ def main(config_path):
         manifest["jobs"].append(item)
         print("[%d/%d] %s" % (number, len(jobs), name), flush=True)
         try:
-            summary = engine.run_group([str(p) for p in files], args, destination,
+            job_args = Namespace(**{**vars(args), "sensor_positions": positions.get(number, {})})
+            summary = engine.run_group([str(p) for p in files], job_args, destination,
                                        safe_name, quiet=True, merge_as=merge_as)
             item["status"] = "ok" if not summary.empty and summary["n_windows"].sum() else "no_valid_windows"
             item["valid_windows"] = int(summary["n_windows"].sum()) if not summary.empty else 0
@@ -163,7 +215,7 @@ def main(config_path):
         sys.stdout.flush()
 
     # Consolidate quality summaries even for groups without valid analysis windows.
-    for filename in ("input_data_quality.csv", "reading_quality.csv", "window_quality.csv"):
+    for filename in ("input_data_quality.csv", "reading_quality.csv", "window_quality.csv", "sensor_positions.csv"):
         tables = []
         for job in manifest["jobs"]:
             report = out / job["output_directory"] / filename
