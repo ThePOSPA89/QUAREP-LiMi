@@ -15,7 +15,7 @@ COLORS = {"OK": "#18734e", "Medium": "#9a6100", "High": "#b32b37",
 
 
 def value(v, default="Not available"):
-    return default if v is None or pd.isna(v) or str(v) == "" else str(v)
+    return default if v is None or (np.isscalar(v) and pd.isna(v)) or str(v) == "" else str(v)
 
 
 def number(v, decimals=2):
@@ -60,7 +60,7 @@ class TextPages:
 
     def line(self, text, size=10, color=NAVY, bold=False, after=.007):
         # Conservative width and leading, including very long file names/notes.
-        width = max(28, int(98 * 10 / size))
+        width = max(24, int(84 * 10 / size))
         lines = []
         for paragraph in str(text).split("\n"):
             lines.extend(textwrap.wrap(paragraph, width=width, break_long_words=True) or [""])
