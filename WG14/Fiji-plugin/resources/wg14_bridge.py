@@ -1,4 +1,4 @@
-"""Fiji bridge. The supplied WG14 engine is bundled without modifications."""
+"""Fiji bridge for WG14 fixed elapsed-time analysis."""
 import hashlib
 import json
 import platform
@@ -30,11 +30,15 @@ def validate(config):
         raise ValueError("Each limit label must match an analysed window label exactly.")
     if any(not np.isfinite(v) or v < 0 for v in limits.values()):
         raise ValueError("Limits must be finite and nonnegative.")
-    for key in ("gap_tolerance", "mean_flag", "baseline"):
+    config.setdefault("min_coverage", 0.95)
+    config.setdefault("max_gap_factor", 3.0)
+    for key in ("min_coverage", "max_gap_factor", "mean_flag", "baseline"):
         if not np.isfinite(config[key]):
             raise ValueError(key + " must be finite")
-    if config["gap_tolerance"] < 1:
-        raise ValueError("Gap tolerance must be at least 1.")
+    if not 0 < config["min_coverage"] <= 1:
+        raise ValueError("Minimum coverage must be in (0, 1].")
+    if config["max_gap_factor"] < 1:
+        raise ValueError("Maximum gap factor must be at least 1.")
     if config["mean_flag"] < 0:
         raise ValueError("Mean flag must be nonnegative.")
     bounds = config.get("valid_range")
@@ -68,7 +72,7 @@ def main(config_path):
     paths, args = validate(config)
     out = config_path.parent
     manifest = {
-        "plugin_version": "1.0.0",
+        "plugin_version": "1.1.0-dev",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "versions": {"python": platform.python_version(), "numpy": np.__version__,
                      "pandas": pd.__version__, "matplotlib": matplotlib.__version__},
@@ -109,9 +113,10 @@ def main(config_path):
                     if row["n_windows"] == 0:
                         print("  %s @ %s: NO VALID WINDOWS; compliance undetermined" % (row["sensor"], row["window"]))
                     else:
-                        result = "no limit supplied" if pd.isna(row["limit_C"]) else ("within limit" if row["compliant"] else "OVER LIMIT")
+                        result = "no limit supplied" if pd.isna(row["limit_C"]) else ("within limit in valid windows only" if row["compliant"] else "OVER LIMIT")
                         print("  %s @ %s: max %.2f C; %s; %d windows" %
                               (row["sensor"], row["window"], row["dT_max_C"], result, row["n_windows"]))
+                    print("    Invalid candidate windows: %d / %d" % (row["n_windows_invalid"], row["n_windows_candidates"]))
             if args.same_room and args.mode == "compare":
                 frame = engine.load_wide([str(p) for p in files], time_col=args.time_col)
                 frame, _ = engine.clean_readings(frame, args.keep_fault_values, args.valid_range)
