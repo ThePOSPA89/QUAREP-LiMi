@@ -205,7 +205,7 @@ def create_report(out, manifest, combined):
             for plot in sorted(dest.glob("*_dT_plot.png")):
                 figure_page(pdf, plot, "Detailed measurement figure | " + group)
         overview = out / "all_groups_dT_overview.png"
-        if overview.is_file():
+        if len(manifest["inputs"]) > 1 and overview.is_file():
             figure_page(pdf, overview, "Comparison overview | All analysed groups")
         doc.start("Reproducibility")
         for key, v in manifest["versions"].items():
