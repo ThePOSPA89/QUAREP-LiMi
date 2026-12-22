@@ -14,7 +14,6 @@ Implements the WG14 publication formula:
 
 Default: fixed elapsed-time windows, closed at both ends, evaluated at observed
 end timestamps. Only full-duration windows inside the recorded span are eligible.
-Legacy mode retains the original sample-count algorithm.
 
 Compliance (AIM 2): vendor room specs give a tolerance PER timescale, so limits
 are per window: --limits 1h=1.0 24h=2.0 tests DeltaT_max <= limit for each
@@ -24,7 +23,6 @@ mean flag (mean DeltaT > 1.5 C "problematic"; SD threshold still undefined).
 Time mode rejects windows with insufficient readings or excessive internal or
 boundary gaps. Defaults (95% expected readings, max gap 3 inferred sample steps)
 are provisional validation settings, not WG14-approved thresholds. No interpolation.
-Legacy mode uses --gap-tolerance instead.
 
 Input formats, all auto-detected:
   - ELV logger export  : Time,Temperature(C),Humidity(%),Dewpoint(C),HeatIndex(C)
@@ -325,20 +323,12 @@ def sensor_quality(series: pd.Series, step: pd.Timedelta) -> dict:
 # ----------------------------------------------------------------------
 # Core sliding-window DeltaT
 # ----------------------------------------------------------------------
-def window_delta_t(series: pd.Series, n_samples: int) -> pd.Series:
-    """DeltaT for every window position: max - min over a trailing window of n_samples.
-
-    Inner term of the formula, max T(t) - min T(t) for t in [t_m, t_m+tau];
-    the caller takes the outer max over t_m. Rolling in pandas is trailing, so
-    each value is labelled with the window END (t_m + tau), not its start.
-    `min_periods=n_samples` keeps only windows fully inside the record.
-    """
-    roll = series.rolling(window=n_samples, min_periods=n_samples)
-    return roll.max() - roll.min()
-
-
 def time_window_delta_t(series, width, step, min_coverage=0.95, max_gap_factor=3.0):
-    """Trailing closed windows [end-width,end], ending at observed timestamps."""
+    """Trailing closed windows [end-width,end], ending at observed timestamps.
+
+    Return masked delta and candidate/gap/coverage counts. Rejection reasons
+    may overlap; only total invalid counts are unique. No extrapolation.
+    """
     times = series.index.as_unit('ns').asi8
     end = np.arange(len(series))
     starts = times - width.value
@@ -362,15 +352,12 @@ def analyse(
     windows: list[str],
     mean_flag: float,
     limits: dict[str, float] | None = None,
-    gap_tolerance: float = 1.5,
-    window_mode: str = 'time',
     min_coverage: float = 0.95,
     max_gap_factor: float = 3.0,
 ) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
     """Run the sliding-window analysis for each sensor and window width.
 
     Time mode uses fixed elapsed durations and separate completeness/gap checks.
-    Legacy mode retains fixed sample counts and the original total-span guard.
 
     Compliance semantics: a per-window limit (AIM 2 — vendor tolerances are per
     timescale) is tested against DeltaT_max. The single mean flag stays as the
@@ -384,14 +371,10 @@ def analyse(
                   and per-sensor coverage
         traces  : {window_label: DataFrame of per-window DeltaT time series per sensor}
     """
-    if window_mode not in ('time', 'legacy'):
-        raise ValueError('window_mode must be time or legacy')
     if not np.isfinite(min_coverage) or not 0 < min_coverage <= 1:
         raise ValueError('min_coverage must be in (0, 1]')
     if not np.isfinite(max_gap_factor) or max_gap_factor < 1:
         raise ValueError('max_gap_factor must be finite and >= 1')
-    if not np.isfinite(gap_tolerance) or gap_tolerance < 1:
-        raise ValueError('gap_tolerance must be finite and >= 1')
     limits = limits or {}
     rows = []
     traces: dict[str, pd.DataFrame] = {}
@@ -414,25 +397,12 @@ def analyse(
             if sensor not in quality:
                 quality[sensor] = sensor_quality(series, step)
 
-            if window_mode == 'legacy':
-                n = int(round(w / step)) + 1
-                if n < 2 or w < step or n > len(series):
-                    print(f"  ! {sensor} @ {w_label}: insufficient samples; skipping.")
-                    continue
-                dT = window_delta_t(series, n)
-                span = series.index.to_series().diff(n - 1)
-                straddles_gap = span > w * gap_tolerance
-                candidates = int(dT.notna().sum())
-                dropped = int((straddles_gap & dT.notna()).sum())
-                dT = dT.mask(straddles_gap)
-                coverage_dropped = 0
-            else:
-                n = int(w // step) + 1
-                if n < 2:
-                    print(f"  ! {sensor} @ {w_label}: window smaller than sampling step; skipping.")
-                    continue
-                dT, candidates, dropped, coverage_dropped = time_window_delta_t(
-                    series, w, step, min_coverage, max_gap_factor)
+            n = int(w // step) + 1
+            if n < 2:
+                print(f"  ! {sensor} @ {w_label}: window smaller than sampling step; skipping.")
+                continue
+            dT, candidates, dropped, coverage_dropped = time_window_delta_t(
+                series, w, step, min_coverage, max_gap_factor)
 
             per_sensor[sensor] = dT
             valid = dT.dropna()
@@ -449,20 +419,21 @@ def analyse(
                 "dT_median_C": round(float(valid.median()), 2) if has else np.nan,
                 "n_windows": int(len(valid)),
                 "n_windows_dropped_gap": dropped,
-                "window_mode": window_mode,
+                "window_mode": "fixed_elapsed_time",
                 "sampling_step": step,
                 "n_windows_candidates": candidates,
                 "n_windows_invalid": candidates - len(valid),
                 "pct_windows_invalid": round(100 * (candidates - len(valid)) / candidates, 2) if candidates else np.nan,
                 "n_windows_dropped_coverage": coverage_dropped,
-                "min_coverage": min_coverage if window_mode == "time" else np.nan,
-                "max_gap_factor": max_gap_factor if window_mode == "time" else np.nan,
-                "legacy_gap_tolerance": gap_tolerance if window_mode == "legacy" else np.nan,
+                "min_coverage": min_coverage,
+                "max_gap_factor": max_gap_factor,
+                "maximum_allowed_gap": step * max_gap_factor,
                 "limit_C": limit,
                 "pct_windows_gt_limit": (round(100.0 * float((valid > limit).mean()), 2)
                                          if has and limit is not None else np.nan),
                 "compliant": (bool(valid.max() <= limit)
                               if has and limit is not None else None),
+                "assessment_scope": "valid windows only" if has else "not assessable",
                 "flag_mean_gt_thr": bool(valid.mean() > mean_flag) if has else False,
                 **quality[sensor],
             })
@@ -585,7 +556,6 @@ def make_plot(
     out_path: str,
     humidity: pd.DataFrame | None = None,
     quiet: bool = False,
-    window_mode: str = "time",
 ) -> None:
     ev = worst_event(traces)
     hm = heatmap_table(traces)
@@ -640,7 +610,7 @@ def make_plot(
             ax.axhline(mean_flag, color="red", ls="--", lw=0.9,
                        label=f"flag {mean_flag:g} °C")
         ax.set_ylabel("ΔT (°C)")
-        ax.set_title(f"Sliding-window ΔT — {w_label} window ({window_mode})"
+        ax.set_title(f"Sliding-window ΔT — {w_label} window (fixed elapsed time)"
                      + (" (bin max)" if bin_t is not None else ""))
         ax.legend(loc="upper right", fontsize=8, ncol=legend_cols)
 
@@ -676,10 +646,6 @@ def make_plot(
             if len(seg):
                 ax.plot(seg.index, seg.values, lw=0.9, label=str(s))
         t_start = t_end - w
-        if window_mode == "legacy":
-            record = df[sensor].dropna()
-            n = int(round(w / infer_step(record.index))) + 1
-            t_start = record.index[record.index.get_loc(t_end) - n + 1]
         ax.axvspan(t_start, t_end, color="red", alpha=0.12,
                    label=f"worst {w_label} window")
         ax.set_ylabel("Temperature (°C)")
@@ -877,7 +843,6 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
               + ", ".join(f"{s}={int(n):,}" for s, n in coverage.items()) + "\n")
 
     summary, traces = analyse(df, args.windows, args.mean_flag, args.limits,
-                              args.gap_tolerance, args.window_mode,
                               args.min_coverage, args.max_gap_factor)
 
     if not quiet and len(summary):
@@ -894,7 +859,7 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
         print(qual.to_string(index=False))
 
         invalid = int(summary["n_windows_invalid"].sum())
-        print(f"\nWindow mode: {args.window_mode}; {invalid:,} invalid candidate windows.")
+        print(f"\nFixed elapsed time; {invalid:,} invalid candidate windows.")
 
         if df.shape[1] >= 2 and not args.same_room:
             print(f"\n(AIM 3 inter-sensor spread skipped: the {df.shape[1]} inputs are "
@@ -916,7 +881,7 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
 
     plot_path = out_dir / f"{stem}_dT_plot.png"
     make_plot(df, traces, args.limits, args.mean_flag, args.baseline,
-              str(plot_path), humidity=humidity, quiet=quiet, window_mode=args.window_mode)
+              str(plot_path), humidity=humidity, quiet=quiet)
 
     if not quiet and len(summary):
         print()
@@ -930,7 +895,7 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
                           f"> limit {r['limit_C']:g} °C "
                           f"({r['pct_windows_gt_limit']} % of windows over)")
             elif len(judged):
-                print("OK  all sensor/window combinations within the given limits.")
+                print("No limit exceedance among valid windows; inspect invalid-window counts.")
         flagged = summary[summary["flag_mean_gt_thr"]]
         if len(flagged):
             combos = ", ".join(f"{r['sensor']}@{r['window']}" for _, r in flagged.iterrows())
@@ -1071,11 +1036,10 @@ def main() -> None:
                         "room-year) instead of grouping the years by room.")
     p.add_argument("--windows", nargs="+", default=["1h", "12h", "24h"],
                    help="window widths (default: 1h 12h 24h)")
-    p.add_argument("--window-mode", choices=["time", "legacy"], default="time")
     p.add_argument("--min-coverage", type=float, default=0.95,
-                   help="time mode: minimum fraction of expected readings (provisional)")
+                   help="minimum fraction of expected readings (provisional)")
     p.add_argument("--max-gap-factor", type=float, default=3.0,
-                   help="time mode: largest permitted gap in inferred sampling steps (provisional)")
+                   help="largest permitted gap in inferred sampling steps (provisional)")
     p.add_argument("--limits", nargs="+", default=None, metavar="WINDOW=degC",
                    help="per-window compliance limits on DeltaT_max (AIM 2 — vendor "
                         "tolerances are per timescale), e.g. --limits 1h=1.0 24h=2.0. "
@@ -1084,9 +1048,6 @@ def main() -> None:
                    help="tentative AIM 3 flag if mean DeltaT exceeds this (C, default 1.5)")
     p.add_argument("--baseline", type=float, default=23.0,
                    help="room set-point for the plot band (C, default 23)")
-    p.add_argument("--gap-tolerance", type=float, default=1.5,
-                   help="legacy only: discard a window whose real span exceeds this multiple of "
-                        "the nominal width (default 1.5; use a large value to disable)")
     p.add_argument("--same-room", action="store_true",
                    help="the given sensors sit in ONE room, so report the AIM 3 "
                         "inter-sensor spread. Off by default: in the Freiburg data one "
