@@ -62,8 +62,8 @@ Use timestamps that pandas can parse consistently, preferably ISO 8601. Local
 times have the original script's daylight-saving and duplicate-handling rules;
 the plugin does not assign a timezone or change timestamp interpretation.
 
-Defaults preserve the original script: windows `1h 24h`, mean flag `1.5 C`,
-plot baseline `23 C`, gap tolerance `1.5`. The mean flag is tentative. The plot's
+Defaults: windows `1h 12h 24h`, mean flag `1.5 C`,
+plot baseline `23 C`, minimum coverage 95%, maximum gap 3 inferred sample steps. The mean flag is tentative. The plot's
 baseline band is a visual reference, not a vendor compliance test.
 
 Limits are **blank by default**. To use your room's actual tolerance values,
@@ -107,29 +107,39 @@ groups. A group with no valid windows is reported explicitly; its compliance
 cannot be determined. A group can contain both measurable and unmeasurable
 sensor/window rows, so always inspect `n_windows` for individual rows.
 
-## Method preserved from the supplied script
+## Fixed elapsed-time method (WG14 v0.1)
 
-For regularly sampled data, a window includes both endpoints: one hour at a
-five-minute interval contains 13 readings. Each sensor's median interval sets
-the sample count using `round(duration / interval) + 1`. Windows are labelled
-by their **end** timestamp. The script reports maximum, percentiles, mean,
-median, coverage, gaps, and the proportion of valid windows above each limit.
+For each sensor, the analysis evaluates closed windows [end - duration, end]
+ending at each observed timestamp, fully inside that sensor's recorded span.
+The default durations are 1 h, 12 h and 24 h. The maximum minus minimum of
+observed temperatures in each valid window gives DeltaT; its maximum across
+valid windows is reported. No interpolation or extension of the duration.
 
-The implementation is count based. For irregular sampling or a duration that
-is not an integer multiple of the inferred step, the actual span can differ
-from the nominal duration. Its gap guard rejects windows whose **total elapsed
-span** exceeds the tolerance times the nominal duration. It does not reject
-every missing sample or every individual long interval. This port preserves
-that behavior; it does not implement a new continuous-time algorithm. Coverage
-and fault filtering likewise retain the supplied method.
+The protocol recommends one-minute sampling. The median observed sampling
+interval is inferred independently for each sensor to support other logger
+cadences; this does not establish protocol conformity for those cadences.
+The expected count is floor(duration / inferred interval) + 1, including
+both endpoints when aligned. The provisional completeness threshold is
+95% of the expected count and the maximum allowed internal or leading gap
+is three inferred intervals. Both can be configured independently.
+At least two readings are required. These defaults are for validation,
+not approved WG14 requirements. Missing readings can hide excursions.
 
-Adjacent windows overlap and are not independent experimental replicates. This
-package is a software conversion; no room measurements were supplied for
-scientific validation.
+The CSV includes expected n_samples (not actual count), inferred sampling
+step, candidate windows, valid windows, invalid windows, invalid percentage,
+gap and coverage rejection counts (which may overlap), and the thresholds.
+Candidate windows end at observed timestamps; missing endpoints are not
+counted as candidate windows. Record-level coverage and largest gap remain
+separate. No valid windows means no assessment. A within-limit result
+applies only to valid windows, not unobserved periods.
+
+Adjacent windows overlap and are not independent experimental replicates.
+The revised method requires software and scientific validation. Previously
+published JAR/ZIP files remain old builds until rebuilt and replaced.
 
 ## Smoke test
 
-Run Compare mode on `example_data/demo_room.csv`, leave windows at `1h 24h`, and
+Run Compare mode on `example_data/demo_room.csv`, set windows to `1h 24h` for this example, and
 enter example limits `1h=1.0 24h=2.0`. The file has 577 readings at five-minute
 intervals over 48 hours, with a linear temperature ramp from 20 to 22.88 C.
 Expected results are:

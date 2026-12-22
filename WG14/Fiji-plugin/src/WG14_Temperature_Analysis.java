@@ -35,32 +35,34 @@ public class WG14_Temperature_Analysis implements PlugIn {
 
             GenericDialog settings = new GenericDialog(TITLE + " - Settings");
             settings.addStringField("Python executable", Prefs.get("wg14.python", IJ.isWindows() ? "python" : "python3"), 42);
-            settings.addStringField("Window durations (space separated)", "1h 24h", 30);
+            settings.addStringField("Window durations (space separated)", "1h 12h 24h", 30);
             settings.addStringField("Limits (optional; e.g. 1h=1.0 24h=2.0)", "", 30);
             settings.addStringField("Timestamp column", "timestamp", 24);
             settings.addNumericField("Mean flag threshold (C; tentative)", 1.5, 2);
             settings.addNumericField("Plot baseline (C)", 23.0, 2);
-            settings.addNumericField("Gap tolerance (multiple of window)", 1.5, 2);
+            settings.addNumericField("Minimum coverage (%, provisional)", 95.0, 1);
+            settings.addNumericField("Maximum gap (sample steps, provisional)", 3.0, 2);
             settings.addStringField("Valid temperature range (optional; e.g. 5 40)", "", 20);
             settings.addCheckbox("Keep logger fault values (-40 and 60 C)", false);
             settings.addCheckbox("Include humidity plot when available", false);
             settings.addCheckbox("Sensors are co-located in ONE room (compare mode only)", false);
             settings.addCheckbox("Open combined summary in ImageJ", true);
             settings.addCheckbox("Open overview chart in ImageJ", true);
-            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nCalculations retain the original count-based window and gap rules.\nThe next dialog selects a parent folder for a NEW results directory.");
+            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
             settings.showDialog();
             if (settings.wasCanceled()) return;
             String python = settings.getNextString().trim();
             List<String> windows = tokens(settings.getNextString());
             List<String> limits = tokens(settings.getNextString());
             String timeCol = settings.getNextString().trim();
-            double mean = settings.getNextNumber(), baseline = settings.getNextNumber(), gap = settings.getNextNumber();
+            double mean = settings.getNextNumber(), baseline = settings.getNextNumber();
+            double coverage = settings.getNextNumber() / 100.0, maxGap = settings.getNextNumber();
             List<String> range = tokens(settings.getNextString());
             boolean keepFaults = settings.getNextBoolean(), humidity = settings.getNextBoolean(), sameRoom = settings.getNextBoolean();
             boolean openSummary = settings.getNextBoolean(), openChart = settings.getNextBoolean();
             if (python.isEmpty() || timeCol.isEmpty() || windows.isEmpty()) throw new IllegalArgumentException("Python executable, timestamp column and windows are required.");
-            if (!Double.isFinite(mean) || mean < 0 || !Double.isFinite(baseline) || !Double.isFinite(gap) || gap < 1)
-                throw new IllegalArgumentException("Enter finite numeric settings; mean threshold >= 0 and gap tolerance >= 1.");
+            if (!Double.isFinite(mean) || mean < 0 || !Double.isFinite(baseline) || !Double.isFinite(coverage) || coverage <= 0 || coverage > 1 || !Double.isFinite(maxGap) || maxGap < 1)
+                throw new IllegalArgumentException("Enter finite settings; mean threshold >= 0, coverage > 0 and <= 100%, maximum gap >= 1 sample step.");
             if (range.size() != 0 && range.size() != 2) throw new IllegalArgumentException("Valid range must be blank or two numbers, e.g. 5 40.");
             List<Double> bounds = null;
             if (!range.isEmpty()) {
@@ -77,7 +79,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             for (File file : inputs) paths.add(file.getCanonicalPath());
             config.put("mode", MODE_KEYS[mode]); config.put("inputs", paths);
             config.put("windows", windows); config.put("limits", limits); config.put("time_col", timeCol);
-            config.put("mean_flag", mean); config.put("baseline", baseline); config.put("gap_tolerance", gap);
+            config.put("mean_flag", mean); config.put("baseline", baseline); config.put("min_coverage", coverage); config.put("max_gap_factor", maxGap);
             config.put("valid_range", bounds); config.put("keep_fault_values", keepFaults);
             config.put("with_humidity", humidity); config.put("same_room", sameRoom);
             Files.write(runDir.resolve("wg14_run.json"), json(config).getBytes(StandardCharsets.UTF_8));

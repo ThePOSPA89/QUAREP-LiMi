@@ -37,17 +37,64 @@ class NumericalChecks(unittest.TestCase):
         self.assertEqual(row.dT_max_C, 12)
         self.assertTrue(row.compliant)  # threshold equality is compliant
         rng = np.random.default_rng(4)
-        series = pd.Series(rng.normal(size=100))
-        actual = engine.window_delta_t(series, 13).dropna().values
+        series = pd.Series(rng.normal(size=100), index=pd.date_range("2024", periods=100, freq="5min"))
+        actual, _, _, _ = engine.time_window_delta_t(series, pd.Timedelta("1h"), pd.Timedelta("5min"))
         expected = [max(series.iloc[i:i+13])-min(series.iloc[i:i+13]) for i in range(88)]
-        np.testing.assert_allclose(actual, expected)
+        np.testing.assert_allclose(actual.dropna().values, expected)
+
+    def test_missing_data_never_extend_window(self):
+        index = pd.to_datetime("2024-01-01") + pd.to_timedelta(list(range(0, 60, 5)) + [90, 95, 100], unit="min")
+        series = pd.Series(np.array(list(range(0, 60, 5)) + [90, 95, 100]) / 100, index=index)
+        result, traces = engine.analyse(series.to_frame("room"), ["1h"], 1.5)
+        self.assertEqual(result.iloc[0].n_windows, 0)
+        self.assertEqual(result.iloc[0].n_windows_invalid, 3)
+        self.assertTrue(traces["1h"]["room"].isna().all())
+        # Relax quality checks independently: fixed elapsed duration still holds.
+        result, traces = engine.analyse(series.to_frame("room"), ["1h"], 1.5,
+                                        min_coverage=0.1, max_gap_factor=10)
+        self.assertAlmostEqual(traces["1h"]["room"].loc[index[12]], 0.6)
+        self.assertLessEqual(result.iloc[0].dT_max_C, 0.6)
+
+    def test_coverage_and_gap_independently(self):
+        index = pd.date_range("2024", periods=61, freq="min")
+        series = pd.Series(np.arange(61, dtype=float), index=index)
+        series = series.drop(index[20:23])
+        row = engine.analyse(series.to_frame("room"), ["1h"], 1.5)[0].iloc[0]
+        self.assertEqual(row.n_windows_dropped_coverage, 0)  # 58/61 >= 95%
+        self.assertEqual(row.n_windows_dropped_gap, 1)  # 4 min gap > 3 min
+        self.assertEqual(row.n_windows_invalid, 1)
+        self.assertTrue(pd.isna(row.compliant))
+        series = pd.Series(np.arange(61, dtype=float), index=index).drop(index[[5, 15, 25, 35]])
+        row = engine.analyse(series.to_frame("room"), ["1h"], 1.5)[0].iloc[0]
+        self.assertEqual(row.n_windows_dropped_gap, 0)
+        self.assertEqual(row.n_windows_dropped_coverage, 1)
+        self.assertEqual(row.n_windows_invalid, 1)
+
+    def test_irregular_sampling_brute_force(self):
+        index = pd.date_range("2024", periods=100, freq="min").delete([8, 17, 26, 55])
+        series = pd.Series(np.random.default_rng(8).normal(size=len(index)), index=index)
+        width, step = pd.Timedelta("1h"), pd.Timedelta("1min")
+        actual, _, _, _ = engine.time_window_delta_t(series, width, step)
+        for end in index:
+            start = end - width
+            window = series.loc[start:end]
+            gaps = window.index.to_series().diff().dropna()
+            valid = (start >= index[0] and len(window) >= 0.95 * 61
+                     and window.index[0] - start <= 3 * step
+                     and (gaps <= 3 * step).all())
+            if valid:
+                self.assertAlmostEqual(actual.loc[end], window.max() - window.min())
+            else:
+                self.assertTrue(pd.isna(actual.loc[end]))
 
     def test_gap_guard(self):
         index = pd.date_range("2024", periods=40, freq="5min")
         index = index[:20].append(index[20:] + pd.Timedelta("2d"))
         data = pd.DataFrame({"room": np.arange(40, dtype=float)}, index=index)
         result, _ = engine.analyse(data, ["1h"], 1.5)
-        self.assertEqual(result.iloc[0].n_windows_dropped_gap, 12)
+        self.assertEqual(result.iloc[0].n_windows_dropped_gap, 9)
+        self.assertEqual(result.iloc[0].n_windows_dropped_coverage, 12)
+        self.assertEqual(result.iloc[0].n_windows_invalid, 12)
         self.assertEqual(result.iloc[0].n_windows, 16)
 
     def test_fault_filter_and_range(self):
@@ -74,7 +121,7 @@ class LauncherChecks(unittest.TestCase):
         out.mkdir()
         config = dict(mode=mode, inputs=[str(p) for p in (inputs or [self.input1, self.input2])],
                       windows=["1h", "24h"], limits=["1h=1.0", "24h=2.0"],
-                      time_col="timestamp", mean_flag=1.5, baseline=23., gap_tolerance=1.5,
+                      time_col="timestamp", mean_flag=1.5, baseline=23., min_coverage=0.95, max_gap_factor=3.0,
                       valid_range=None, keep_fault_values=False, with_humidity=True, same_room=False)
         config.update(kwargs)
         (out / "wg14_run.json").write_text(json.dumps(config), encoding="utf-8")
@@ -86,7 +133,7 @@ class LauncherChecks(unittest.TestCase):
         manifest = json.loads((out / "manifest.json").read_text()) if (out / "manifest.json").exists() else None
         return process.returncode, manifest, out, log
 
-    def test_compare_matches_original_engine(self):
+    def test_compare_matches_fixed_time_engine(self):
         code, manifest, out, log = self.run_plugin()
         self.assertEqual(code, 0, log)
         self.assertEqual(manifest["status"], "completed")
@@ -135,7 +182,7 @@ class LauncherChecks(unittest.TestCase):
         self.assertEqual(manifest["status"], "completed_with_skips")
 
     def test_invalid_parameters(self):
-        for change in [dict(windows=["0h"]), dict(limits=["12h=1"]), dict(valid_range=[40, 5])]:
+        for change in [dict(windows=["0h"]), dict(limits=["12h=1"]), dict(valid_range=[40, 5]), dict(min_coverage=0), dict(max_gap_factor=0.5)]:
             with self.subTest(change=change):
                 code, manifest, out, log = self.run_plugin(**change)
                 self.assertEqual(code, 1, log)
