@@ -132,6 +132,28 @@ retained timestamp for ordinary files; tidy input uses its existing pivot).
 The input audit refers to full files even when statistical analysis is restricted.
 The data quality summary opens in ImageJ at the end of the run.
 
+### Temperature sensor positions
+
+Enable **Record temperature sensor positions (optional metadata)** (enabled by
+default). After choosing files and the analysis settings, the local scanner
+identifies the actual analysis series, including individual channels of wide or
+tidy CSV files. The position dialog provides a dropdown for each sensor and an
+optional free-text description (e.g. height, distance, exact device, air or
+surface contact). Apply one position to all sensors if appropriate, or leave
+positions as Not specified. Other (describe) requires a description.
+
+For merged records a position describes the entire merged analysis series;
+only merge files recorded at the same physical measurement location. If a
+sensor was moved, analyse separate records rather than assign one misleading
+position to a mixed record.
+
+Positions are metadata only. They appear in `wg14_run.json`, `manifest.json`,
+group and combined DeltaT summaries, reading/window quality summaries,
+`sensor_positions.csv` and `all_groups_sensor_positions.csv` (including source
+files), and temperature/DeltaT plot legends. They do not change calculations
+or assume position-specific manufacturer limits. The categories are working
+metadata suggestions, not approved WG14 protocol requirements.
+
 ## Results
 
 * `all_groups_dT_summary.csv`: combined sensor/window summaries with group and
