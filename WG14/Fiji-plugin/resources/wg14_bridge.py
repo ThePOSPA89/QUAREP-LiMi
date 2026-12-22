@@ -162,7 +162,7 @@ def main(config_path):
         single_position = {"sensor_position": position.strip(), "position_notes": notes.strip()}
     out = config_path.parent
     manifest = {
-        "plugin_version": "1.4.1-dev",
+        "plugin_version": "1.4.2-dev",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "versions": {"python": platform.python_version(), "numpy": np.__version__,
                      "pandas": pd.__version__, "matplotlib": matplotlib.__version__},

@@ -145,6 +145,30 @@ class LauncherChecks(unittest.TestCase):
         self.assertTrue((out / "all_groups_dT_overview.png").is_file())
         self.assertEqual(len(list(out.glob("*/*_dT_plot.png"))), 1)
 
+    def test_detailed_plot_selection(self):
+        code, manifest, out, log = self.run_plugin(mode="per_file")
+        self.assertEqual(code, 0, log)
+        expected = sorted(p.relative_to(out).as_posix() for p in out.glob("*/*_dT_plot.png"))
+        self.assertEqual(len(expected), 2)
+        self.assertTrue((out / "all_groups_dT_overview.png").is_file())
+        # Root overview, engine files and unrelated directories must not be opened.
+        (out / "engine" / "fake_dT_plot.png").touch()
+        (out / "fake_dT_plot.png").touch()
+        (out / "unrelated").mkdir()
+        (out / "unrelated" / "fake_dT_plot.png").touch()
+        classes = self.folder / "harness"
+        classes.mkdir()
+        subprocess.run(["javac", "-cp", CLASSPATH, "-d", str(classes),
+                        str(ROOT / "LauncherLifecycleCheck.java")], check=True,
+                       capture_output=True, text=True, timeout=60)
+        cp = os.pathsep.join([str(classes), CLASSPATH])
+        def list_plots(directory):
+            return subprocess.check_output(["java", "-Djava.awt.headless=true", "-cp", cp,
+                                            "LauncherLifecycleCheck", "plots", str(directory)],
+                                           text=True, timeout=30).splitlines()
+        self.assertEqual(list_plots(out), expected)
+        self.assertEqual(list_plots(self.folder / "empty output"), [])
+
     def test_single_csv_position(self):
         assignment = dict(sensor_position="Inside incubator", position_notes="Air near sample")
         code, manifest, out, log = self.run_plugin(inputs=[self.input1], single_csv_position=assignment)

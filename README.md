@@ -39,7 +39,7 @@ sampling-gap criteria. The initial 95% / three-sample-step defaults are
 provisional and not WG14-approved thresholds; see the usage guide.
 
 See the validation report for the automated numerical and headless Java/Python
-checks of the current development build (1.4.1-dev). Testing used headless Java-to-Python execution; interactive Fiji dialogs
+checks of the current development build (1.4.2-dev). Testing used headless Java-to-Python execution; interactive Fiji dialogs
 still require a local smoke test. No real logger dataset was supplied for
 scientific validation.
 

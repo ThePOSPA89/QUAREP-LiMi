@@ -6,7 +6,10 @@ public class LauncherLifecycleCheck {
     public static void main(String[] args) throws Exception {
         Path run = Paths.get(args[1]).toAbsolutePath();
         Files.createDirectories(run);
-        if (args[0].equals("cancel")) {
+        if (args[0].equals("plots")) {
+            for (Path plot : WG14_Temperature_Analysis.detailedPlots(run))
+                System.out.println(run.relativize(plot).toString().replace(java.io.File.separatorChar, '/'));
+        } else if (args[0].equals("cancel")) {
             AtomicBoolean flag = new AtomicBoolean(true);
             int code = WG14_Temperature_Analysis.execute(args[2], run, flag, false);
             if (code != 130) throw new AssertionError("Expected cancellation");
