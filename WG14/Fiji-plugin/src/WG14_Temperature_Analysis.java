@@ -51,7 +51,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             settings.addCheckbox("Sensors are co-located in ONE room (compare mode only)", false);
             settings.addCheckbox("Open combined summary in ImageJ", true);
             settings.addCheckbox("Open overview chart in ImageJ", true);
-            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nDates: YYYY-MM-DD or DD.MM.YYYY, optionally HH:MM[:SS].\nBlank bounds use the full record; date-only end or 24:00 includes the whole day.\nBy default the period affects detailed plots only, not the summary or overview.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
+            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nDates: YYYY-MM-DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS].\nBlank bounds use the full record; date-only end or 24:00 includes the whole day.\nBy default the period affects detailed plots only, not the summary or overview.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
             settings.showDialog();
             if (settings.wasCanceled()) return;
             String python = settings.getNextString().trim();
