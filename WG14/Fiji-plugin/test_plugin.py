@@ -195,6 +195,10 @@ class LauncherChecks(unittest.TestCase):
                 lo, hi = engine.period_bounds(start, end)
                 self.assertEqual(lo, pd.Timestamp("2024-01-01"))
                 self.assertEqual(hi, pd.Timestamp("2024-01-01 23:59:59.999999999"))
+        lo, hi = engine.period_bounds("2022.01.01. 06:05", "2022.01.02. 24:00")
+        self.assertEqual(lo, pd.Timestamp("2022-01-01 06:05"))
+        self.assertEqual(hi, pd.Timestamp("2022-01-02 23:59:59.999999999"))
+        self.assertEqual(engine.period_bounds("2024.1.1", "2024.1.1.")[0], pd.Timestamp("2024-01-01"))
         lo, hi = engine.period_bounds("1.1.2024, 6:00", "2024-01-01T12:00:30")
         self.assertEqual(lo, pd.Timestamp("2024-01-01 06:00"))
         self.assertEqual(hi, pd.Timestamp("2024-01-01 12:00:30"))
@@ -204,8 +208,8 @@ class LauncherChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Period start: invalid value"):
             engine.period_bounds("2024-01-01 24:00", "")
         code, manifest, out, log = self.run_plugin(inputs=[self.input1],
-            windows=["1h"], limits=[], period_start="01.01.2024 06:00",
-            period_end="01.01.2024 12:00", restrict_analysis=True)
+            windows=["1h"], limits=[], period_start="2024.01.01. 06:00",
+            period_end="2024.01.01. 12:00", restrict_analysis=True)
         self.assertEqual(code, 0, log)
         self.assertEqual(pd.read_csv(out / "all_groups_dT_summary.csv").iloc[0].n_windows, 61)
 
