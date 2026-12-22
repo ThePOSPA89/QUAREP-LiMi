@@ -149,9 +149,20 @@ def main(config_path):
     paths, args = validate(config)
     jobs = plan_jobs(paths, args.mode)
     positions = validate_positions(config, jobs)
+    single_position = config.get("single_csv_position")
+    if single_position is not None:
+        if len(paths) != 1 or positions or not isinstance(single_position, dict):
+            raise ValueError("Single CSV position requires exactly one input and no individual assignments.")
+        position = single_position.get("sensor_position")
+        notes = single_position.get("position_notes", "")
+        if not isinstance(position, str) or not position.strip() or not isinstance(notes, str):
+            raise ValueError("Invalid single CSV position metadata.")
+        if position == "Other (describe)" and not notes.strip():
+            raise ValueError("Please describe the Other sensor position.")
+        single_position = {"sensor_position": position.strip(), "position_notes": notes.strip()}
     out = config_path.parent
     manifest = {
-        "plugin_version": "1.4.0-dev",
+        "plugin_version": "1.4.1-dev",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "versions": {"python": platform.python_version(), "numpy": np.__version__,
                      "pandas": pd.__version__, "matplotlib": matplotlib.__version__},
@@ -179,7 +190,8 @@ def main(config_path):
         manifest["jobs"].append(item)
         print("[%d/%d] %s" % (number, len(jobs), name), flush=True)
         try:
-            job_args = Namespace(**{**vars(args), "sensor_positions": positions.get(number, {})})
+            job_args = Namespace(**{**vars(args), "sensor_positions": positions.get(number, {}),
+                                    "single_csv_position": single_position})
             summary = engine.run_group([str(p) for p in files], job_args, destination,
                                        safe_name, quiet=True, merge_as=merge_as)
             item["status"] = "ok" if not summary.empty and summary["n_windows"].sum() else "no_valid_windows"
