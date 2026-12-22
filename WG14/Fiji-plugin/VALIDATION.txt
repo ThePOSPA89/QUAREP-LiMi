@@ -1,10 +1,11 @@
-WG14 1.4.2-dev - automated software validation
+WG14 1.5.0-dev - automated software validation
 Headless Java/Python tests with synthetic input; not a Fiji GUI or scientific validation.
 test_all_grouping_modes (__main__.LauncherChecks.test_all_grouping_modes) ... ok
 test_compare_matches_fixed_time_engine (__main__.LauncherChecks.test_compare_matches_fixed_time_engine) ... ok
 test_detailed_plot_selection (__main__.LauncherChecks.test_detailed_plot_selection) ... ok
 test_failure_keeps_good_file (__main__.LauncherChecks.test_failure_keeps_good_file) ... ok
 test_invalid_parameters (__main__.LauncherChecks.test_invalid_parameters) ... ok
+test_pdf_report_and_severity (__main__.LauncherChecks.test_pdf_report_and_severity) ... ok
 test_period_date_only_and_empty (__main__.LauncherChecks.test_period_date_only_and_empty) ... ok
 test_period_formats (__main__.LauncherChecks.test_period_formats) ... ok
 test_period_same_room_spread (__main__.LauncherChecks.test_period_same_room_spread) ... ok
@@ -22,8 +23,9 @@ test_gap_guard (__main__.NumericalChecks.test_gap_guard) ... ok
 test_inclusive_endpoints_and_brute_force (__main__.NumericalChecks.test_inclusive_endpoints_and_brute_force) ... ok
 test_irregular_sampling_brute_force (__main__.NumericalChecks.test_irregular_sampling_brute_force) ... ok
 test_missing_data_never_extend_window (__main__.NumericalChecks.test_missing_data_never_extend_window) ... ok
+test_severity_boundaries (__main__.NumericalChecks.test_severity_boundaries) ... ok
 
 ----------------------------------------------------------------------
-Ran 22 tests in 42.928s
+Ran 24 tests in 47.951s
 
 OK
