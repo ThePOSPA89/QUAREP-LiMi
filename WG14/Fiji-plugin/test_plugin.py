@@ -188,6 +188,27 @@ class LauncherChecks(unittest.TestCase):
                 self.assertEqual(code, 1, log)
                 self.assertIn("ValueError", log)
 
+    def test_period_formats(self):
+        for start in ("2024-01-01", "01.01.2024", "1.1.2024", "  2024-1-1  "):
+            for end in ("2024-01-01", "01.01.2024", "01.01.2024 24:00",
+                        "2024-01-01 24:00:00"):
+                lo, hi = engine.period_bounds(start, end)
+                self.assertEqual(lo, pd.Timestamp("2024-01-01"))
+                self.assertEqual(hi, pd.Timestamp("2024-01-01 23:59:59.999999999"))
+        lo, hi = engine.period_bounds("1.1.2024, 6:00", "2024-01-01T12:00:30")
+        self.assertEqual(lo, pd.Timestamp("2024-01-01 06:00"))
+        self.assertEqual(hi, pd.Timestamp("2024-01-01 12:00:30"))
+        for bad in ("31.02.2024", "2024-01-01 24:01", "2024-01-01 12:60", "01/02/2024"):
+            with self.assertRaisesRegex(ValueError, "Period end: invalid value"):
+                engine.period_bounds("", bad)
+        with self.assertRaisesRegex(ValueError, "Period start: invalid value"):
+            engine.period_bounds("2024-01-01 24:00", "")
+        code, manifest, out, log = self.run_plugin(inputs=[self.input1],
+            windows=["1h"], limits=[], period_start="01.01.2024 06:00",
+            period_end="01.01.2024 12:00", restrict_analysis=True)
+        self.assertEqual(code, 0, log)
+        self.assertEqual(pd.read_csv(out / "all_groups_dT_summary.csv").iloc[0].n_windows, 61)
+
     def test_period_selection(self):
         # 6 hours at five-minute intervals = 73 samples; 61 one-hour windows.
         settings = dict(inputs=[self.input1], windows=["1h"], limits=["1h=1.0"],
