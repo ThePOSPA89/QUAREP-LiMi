@@ -172,8 +172,12 @@ metadata suggestions, not approved WG14 protocol requirements.
 * `launcher_status.txt`: process exit status or cancellation.
 * `engine/`: the bundled Python files actually executed for this run.
 
-The combined summary and overview can open automatically in ImageJ. Individual
-plots remain in the group's output directory. A failed group does not stop other
+By default the detailed multi-panel analysis figure (`*_dT_plot.png`) opens
+in ImageJ when analysis finishes, rather than the overview or tables. In batch
+mode choose First plot (default), All plots, or Do not open. All plots remain
+saved in their group directories. The combined summary, data quality report,
+and overview can each be opened automatically via separate optional checkboxes.
+A failed group does not stop other
 groups. A group with no valid windows is reported explicitly; its compliance
 cannot be determined. A group can contain both measurable and unmeasurable
 sensor/window rows, so always inspect `n_windows` for individual rows.
