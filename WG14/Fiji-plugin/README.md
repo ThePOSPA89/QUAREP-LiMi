@@ -157,6 +157,33 @@ files), and temperature/DeltaT plot legends. They do not change calculations
 or assume position-specific manufacturer limits. The categories are working
 metadata suggestions, not approved WG14 protocol requirements.
 
+### Automatic PDF report
+
+Each completed run writes `WG14_Room_Temperature_Report.pdf` in the results
+folder (no additional Python packages). It contains a screening summary,
+analysis settings and scope, sensor positions and source files, statistics for
+each window duration, data-quality audit, filtering and rejection counts,
+detailed figures, overview and reproducibility information. Reports are also
+generated for runs with no valid windows or failed groups, where possible.
+Enable **Open PDF report after analysis** to open the system PDF viewer.
+The detailed Fiji figure still opens by default.
+
+**Descriptive severity:** for each duration, supply its applicable limit L
+in the existing Limits field. The default warning fraction is 80% of L;
+change it using **PDF medium warning (% of supplied limit)**.
+
+* OK (small): DeltaT <= warning fraction times L.
+* Medium: warning fraction times L < DeltaT <= L.
+* High: DeltaT > L.
+* No limit supplied: no severity/compliance assigned.
+* Not assessable: no valid windows.
+
+The rating for a sensor and duration is the worst category among valid windows.
+Counts are based on unrounded DeltaT values. They are also exported in the
+summary CSV. This is a provisional screening convention, not a WG14 standard;
+no vendor limit is inferred. Invalid windows are excluded, not considered OK.
+The tentative mean flag and temperature plot reference band are not these limits.
+
 ## Results
 
 * `all_groups_dT_summary.csv`: combined sensor/window summaries with group and
