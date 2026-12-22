@@ -168,7 +168,17 @@ class LauncherChecks(unittest.TestCase):
         self.assertTrue(data.startswith(b"%PDF-"))
         self.assertTrue(data.rstrip().endswith(b"%%EOF"))
         self.assertGreater(len(data), 10000)
-        self.assertGreaterEqual(data.count(b"/Type /Page\n"), 3)
+        import re
+        import shutil
+        self.assertGreaterEqual(len(re.findall(rb"/Type\s*/Page\b", data)), 3)
+        # Keep a synthetic validation report for PDF layout inspection.
+        (ROOT / "build").mkdir(exist_ok=True)
+        shutil.copy2(report, ROOT / "build" / "validation_report.pdf")
+        if shutil.which("pdftotext"):
+            extracted = subprocess.check_output(["pdftotext", str(report), "-"], text=True)
+            for label in ("Room temperature analysis", "Microscope table", "No limit supplied",
+                          "Source data quality", "Reproducibility"):
+                self.assertIn(label, extracted)
         rows = pd.read_csv(out / "all_groups_dT_summary.csv").set_index("window")
         self.assertEqual(rows.loc["1h", "severity"], "Medium")
         self.assertEqual(rows.loc["12h", "severity"], "Medium")
