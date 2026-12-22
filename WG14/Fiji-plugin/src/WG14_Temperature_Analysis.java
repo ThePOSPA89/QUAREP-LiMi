@@ -121,7 +121,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             JButton stop = new JButton("Cancel"); stop.addActionListener(e -> {cancel.set(true); stop.setEnabled(false);});
             content.add(stop); progress.pack();
             SwingWorker<Integer,Void> worker = new SwingWorker<Integer,Void>() {
-                protected Integer doInBackground() throws Exception { return execute(python, tmp, cancel, false); }
+                protected Integer doInBackground() throws Exception { return WG14_Temperature_Analysis.execute(python, tmp, cancel, false); }
                 protected void done() { progress.dispose(); }
             };
             // Queue startup on the EDT so a fast result cannot dispose before show.
