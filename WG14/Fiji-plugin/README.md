@@ -163,7 +163,7 @@ Each completed run writes `WG14_Room_Temperature_Report.pdf` in the results
 folder (no additional Python packages). It contains a screening summary,
 analysis settings and scope, sensor positions and source files, statistics for
 each window duration, data-quality audit, filtering and rejection counts,
-detailed figures, overview and reproducibility information. Reports are also
+detailed figures, comparison overview (multiple CSVs only) and reproducibility information. Reports are also
 generated for runs with no valid windows or failed groups, where possible.
 Enable **Open PDF report after analysis** to open the system PDF viewer.
 The detailed Fiji figure still opens by default.
@@ -188,7 +188,7 @@ The tentative mean flag and temperature plot reference band are not these limits
 
 * `all_groups_dT_summary.csv`: combined sensor/window summaries with group and
   source-file identities.
-* `all_groups_dT_overview.png`: comparison chart, when measured results exist.
+* `all_groups_dT_overview.png`: comparison chart, only for multiple CSVs when measured results exist. A single CSV has no comparison figure or comparison PDF page.
 * One numbered subdirectory per group containing the original `*_dT_summary.csv`
   and `*_dT_plot.png`. Plots retain raw/envelope temperatures, window DeltaT,
   worst-event zoom, optional humidity, and the original conditional heatmap.
@@ -203,7 +203,7 @@ By default the detailed multi-panel analysis figure (`*_dT_plot.png`) opens
 in ImageJ when analysis finishes, rather than the overview or tables. In batch
 mode choose First plot (default), All plots, or Do not open. All plots remain
 saved in their group directories. The combined summary, data quality report,
-and overview can each be opened automatically via separate optional checkboxes.
+and overview can each be opened automatically via separate optional checkboxes. The overview checkbox is hidden for a single CSV.
 A failed group does not stop other
 groups. A group with no valid windows is reported explicitly; its compliance
 cannot be determined. A group can contain both measurable and unmeasurable
