@@ -145,6 +145,72 @@ class LauncherChecks(unittest.TestCase):
         self.assertTrue((out / "all_groups_dT_overview.png").is_file())
         self.assertEqual(len(list(out.glob("*/*_dT_plot.png"))), 1)
 
+    def test_sensor_positions_and_scan(self):
+        import base64
+        index = pd.date_range("2024", periods=301, freq="5min")
+        first = self.folder / "wide A.csv"
+        second = self.folder / "wide B.csv"
+        pd.DataFrame({"timestamp": index, "A": 20 + np.arange(301)/100,
+                      "B": 21 + np.arange(301)/100}).to_csv(first, index=False)
+        pd.DataFrame({"timestamp": index, "A": 22 + np.arange(301)/100,
+                      "C": 23 + np.arange(301)/100}).to_csv(second, index=False)
+        scan = self.folder / "sensor scan"
+        scan.mkdir()
+        (scan / "wg14_run.json").write_text(json.dumps({
+            "scan_sensors_only": True, "inputs": [str(first), str(second)],
+            "mode": "compare", "time_col": "timestamp"
+        }), encoding="utf-8")
+        run = subprocess.run(["java", "-Djava.awt.headless=true", "-cp", CLASSPATH,
+                              "WG14_Temperature_Analysis", "--run", sys.executable, str(scan)],
+                             capture_output=True, text=True, timeout=90)
+        self.assertEqual(run.returncode, 0, (scan / "run.log").read_text())
+        records = [line.split("\t") for line in (scan / "available_sensors.txt").read_text().splitlines()]
+        decoded = {base64.b64decode(r[2]).decode(): base64.b64decode(r[3]).decode() for r in records}
+        self.assertEqual(set(decoded), {"A", "B", "A_2", "C"})
+        self.assertEqual(decoded["A"], str(first.resolve()))
+        self.assertEqual(decoded["A_2"], str(second.resolve()))
+        assignments = [
+            dict(group_number=1, sensor="A", sensor_position="Microscope table",
+                 position_notes="10 cm above table"),
+            dict(group_number=1, sensor="A_2", sensor_position="Inside incubator",
+                 position_notes="Air near sample"),
+        ]
+        code, manifest, out, log = self.run_plugin(inputs=[first, second], sensor_positions=assignments,
+                                                   with_humidity=False)
+        self.assertEqual(code, 0, log)
+        self.assertEqual(manifest["configuration"]["sensor_positions"], assignments)
+        summary = pd.read_csv(out / "all_groups_dT_summary.csv")
+        self.assertEqual(summary.loc[summary.sensor == "A", "sensor_position"].unique().tolist(), ["Microscope table"])
+        self.assertEqual(summary.loc[summary.sensor == "A_2", "sensor_position"].unique().tolist(), ["Inside incubator"])
+        self.assertEqual(summary.loc[summary.sensor == "B", "sensor_position"].unique().tolist(), ["Not specified"])
+        metadata = pd.read_csv(out / "all_groups_sensor_positions.csv").set_index("sensor")
+        self.assertEqual(metadata.loc["A_2", "source_files"], str(second.resolve()))
+        self.assertEqual(metadata.loc["A", "position_notes"], "10 cm above table")
+        reference, _ = engine.analyse(engine.load_wide([first, second]), ["1h", "24h"], 1.5, {"1h": 1., "24h": 2.})
+        for column in ("sensor", "window", "n_windows", "dT_max_C", "compliant"):
+            self.assertEqual(summary[column].tolist(), reference[column].tolist(), column)
+        quality = pd.read_csv(out / "all_groups_window_quality.csv")
+        self.assertTrue((quality.loc[quality.sensor == "A_2", "sensor_position"] == "Inside incubator").all())
+
+    def test_sensor_positions_merged_and_per_file(self):
+        code, manifest, out, log = self.run_plugin(mode="merge", sensor_positions=[
+            dict(group_number=1, sensor="CH1A", sensor_position="Near laser module", position_notes="Adjacent air")
+        ])
+        self.assertEqual(code, 0, log)
+        summary = pd.read_csv(out / "all_groups_dT_summary.csv")
+        self.assertTrue((summary.sensor_position == "Near laser module").all())
+        meta = pd.read_csv(out / "all_groups_sensor_positions.csv").iloc[0]
+        self.assertIn(str(self.input1.resolve()), meta.source_files)
+        self.assertIn(str(self.input2.resolve()), meta.source_files)
+        code, manifest, out, log = self.run_plugin(mode="per_file", sensor_positions=[
+            dict(group_number=1, sensor=self.input1.stem, sensor_position="Inside incubator", position_notes=""),
+            dict(group_number=2, sensor=self.input2.stem, sensor_position="Outside incubator", position_notes="")
+        ])
+        self.assertEqual(code, 0, log)
+        metadata = pd.read_csv(out / "all_groups_sensor_positions.csv").set_index("sensor")
+        self.assertEqual(metadata.loc[self.input1.stem, "sensor_position"], "Inside incubator")
+        self.assertEqual(metadata.loc[self.input2.stem, "sensor_position"], "Outside incubator")
+
     def test_all_grouping_modes(self):
         for mode, count in [("merge", 1), ("per_file", 2), ("by_room", 1)]:
             with self.subTest(mode=mode):
