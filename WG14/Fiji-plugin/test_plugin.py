@@ -92,7 +92,9 @@ class NumericalChecks(unittest.TestCase):
         index = index[:20].append(index[20:] + pd.Timedelta("2d"))
         data = pd.DataFrame({"room": np.arange(40, dtype=float)}, index=index)
         result, _ = engine.analyse(data, ["1h"], 1.5)
-        self.assertEqual(result.iloc[0].n_windows_dropped_gap, 12)
+        self.assertEqual(result.iloc[0].n_windows_dropped_gap, 9)
+        self.assertEqual(result.iloc[0].n_windows_dropped_coverage, 12)
+        self.assertEqual(result.iloc[0].n_windows_invalid, 12)
         self.assertEqual(result.iloc[0].n_windows, 16)
 
     def test_fault_filter_and_range(self):
