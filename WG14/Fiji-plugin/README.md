@@ -134,8 +134,11 @@ The data quality summary opens in ImageJ at the end of the run.
 
 ### Temperature sensor positions
 
-Enable **Record temperature sensor positions (optional metadata)** (enabled by
-default). After choosing files and the analysis settings, the local scanner
+When one CSV is selected, choose **Sensor position (optional)** and enter
+optional details directly in Settings. No extra sensor dialog is needed.
+The selected position describes that file (shared by all channels if present).
+For multiple CSVs, enable **Record temperature sensor positions (optional metadata)**
+(enabled by default). After choosing files and the analysis settings, the local scanner
 identifies the actual analysis series, including individual channels of wide or
 tidy CSV files. The position dialog provides a dropdown for each sensor and an
 optional free-text description (e.g. height, distance, exact device, air or
