@@ -1,4 +1,4 @@
-WG14 1.2.1-dev - automated software validation
+WG14 1.2.2-dev - automated software validation
 Headless Java/Python tests with synthetic input; not a Fiji GUI or scientific validation.
 test_all_grouping_modes (__main__.LauncherChecks.test_all_grouping_modes) ... ok
 test_compare_matches_fixed_time_engine (__main__.LauncherChecks.test_compare_matches_fixed_time_engine) ... ok
@@ -19,6 +19,6 @@ test_irregular_sampling_brute_force (__main__.NumericalChecks.test_irregular_sam
 test_missing_data_never_extend_window (__main__.NumericalChecks.test_missing_data_never_extend_window) ... ok
 
 ----------------------------------------------------------------------
-Ran 17 tests in 19.882s
+Ran 17 tests in 27.515s
 
 OK
