@@ -27,7 +27,7 @@ windows, with explicit missing-data quality checks.
 
 Modes: compare files side by side, merge one room's records, analyse each file
 separately, or group yearly files by room. Outputs include summaries, plots,
-settings, software versions, logs, and detailed data quality reports. Optional start/end dates restrict detailed
+settings, software versions, logs, and detailed data quality reports. Optional sensor position metadata records the physical measurement location for each analysis channel. Optional start/end dates restrict detailed
 plots; a separate checkbox also restricts statistical analysis. Vendor limits are supplied by the user;
 no tolerance is assumed by default.
 
@@ -39,7 +39,7 @@ sampling-gap criteria. The initial 95% / three-sample-step defaults are
 provisional and not WG14-approved thresholds; see the usage guide.
 
 See the validation report for the automated numerical and headless Java/Python
-checks of the current development build (1.3.0-dev). Testing used headless Java-to-Python execution; interactive Fiji dialogs
+checks of the current development build (1.4.0-dev). Testing used headless Java-to-Python execution; interactive Fiji dialogs
 still require a local smoke test. No real logger dataset was supplied for
 scientific validation.
 
