@@ -187,6 +187,7 @@ def load_wide(paths: list[str] | str, time_col: str = "timestamp") -> pd.DataFra
         paths = [paths]
 
     frames = []
+    sources = {}
     for p in paths:
         frame = load_one(p, time_col=time_col)
         for col in frame.columns:
@@ -195,12 +196,14 @@ def load_wide(paths: list[str] | str, time_col: str = "timestamp") -> pd.DataFra
                 name, k = f"{col}_{k}", k + 1
             if name != str(col):
                 frame = frame.rename(columns={col: name})
+            sources[name] = [str(Path(p).resolve())]
         frames.append(frame)
 
     df = pd.concat(frames, axis=1).sort_index()
     df = df[~df.index.duplicated(keep="first")]
     if df.empty:
         raise ValueError("No data loaded.")
+    df.attrs["sensor_sources"] = sources
     return df
 
 
@@ -225,7 +228,9 @@ def load_merged(paths: list[str] | list[Path], name: str,
     merged = pd.concat(series).sort_index()
     # Overlapping exports would otherwise double-count a reading.
     merged = merged[~merged.index.duplicated(keep="first")]
-    return merged.rename(name).to_frame()
+    result = merged.rename(name).to_frame()
+    result.attrs["sensor_sources"] = {str(name): [str(Path(p).resolve()) for p in paths]}
+    return result
 
 
 def load_humidity(paths: list[str] | list[Path], merge_as: str | None = None,
@@ -571,7 +576,11 @@ def make_plot(
     humidity: pd.DataFrame | None = None,
     quiet: bool = False,
     period_title: str | None = None,
+    sensor_positions: dict | None = None,
 ) -> None:
+    def display_label(sensor):
+        position = (sensor_positions or {}).get(str(sensor), {}).get("sensor_position", "Not specified")
+        return str(sensor) if position == "Not specified" else f"{sensor} — {position}"
     ev = worst_event(traces)
     hm = heatmap_table(traces)
 
@@ -595,11 +604,11 @@ def make_plot(
         color = ax0._get_lines.get_next_color()
         if bin_raw is None:
             _draw_series(ax0, df[s], binned=False, lw=0.6, color=color,
-                         label=str(s))
+                         label=display_label(s))
         else:
             ax0.fill_between(lo.index, lo[s].values, hi[s].values,
                              color=color, alpha=0.22, lw=0, rasterized=True)
-            ax0.plot(mid.index, mid[s].values, lw=0.8, color=color, label=str(s))
+            ax0.plot(mid.index, mid[s].values, lw=0.8, color=color, label=display_label(s))
     ax0.axhspan(baseline - 1.5, baseline + 1.5, color="green", alpha=0.08,
                 label=f"{baseline:g} +/- 1.5 C")
     ax0.axhline(baseline, color="grey", ls="--", lw=0.7)
@@ -616,7 +625,7 @@ def make_plot(
         plot_df = trace if bin_t is None else trace.resample(bin_t).max()
         for s in plot_df.columns:
             _draw_series(ax, plot_df[s], binned=bin_t is not None, lw=0.7,
-                         label=str(s), rasterized=len(plot_df) > 20000)
+                         label=display_label(s), rasterized=len(plot_df) > 20000)
         limit = limits.get(w_label)
         if limit is not None:
             ax.axhline(limit, color="red", ls="-", lw=1.0,
@@ -659,12 +668,12 @@ def make_plot(
         for s in window_view.columns:
             seg = window_view[s].dropna()
             if len(seg):
-                ax.plot(seg.index, seg.values, lw=0.9, label=str(s))
+                ax.plot(seg.index, seg.values, lw=0.9, label=display_label(s))
         t_start = t_end - w
         ax.axvspan(t_start, t_end, color="red", alpha=0.12,
                    label=f"worst {w_label} window")
         ax.set_ylabel("Temperature (°C)")
-        ax.set_title(f"Worst event — {sensor}: ΔT({w_label}) = {val:.2f} °C, "
+        ax.set_title(f"Worst event — {display_label(sensor)}: ΔT({w_label}) = {val:.2f} °C, "
                      f"window ending {t_end:%Y-%m-%d %H:%M}")
         ax.legend(loc="upper right", fontsize=8, ncol=legend_cols)
 
@@ -967,6 +976,24 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
     else:
         df = load_wide(paths, time_col=args.time_col)
 
+    # Metadata describes the actual analysis series, never changes its values.
+    assigned = getattr(args, "sensor_positions", {}) or {}
+    positions = {}
+    position_rows = []
+    for sensor in df.columns:
+        name = str(sensor)
+        meta = assigned.get(name, {})
+        position = meta.get("sensor_position", "Not specified")
+        notes = meta.get("position_notes", "")
+        positions[name] = {"sensor_position": position, "position_notes": notes}
+        position_rows.append({"sensor": name, **positions[name],
+                              "source_files": ";".join(df.attrs.get("sensor_sources", {}).get(name, paths))})
+    unknown = set(assigned) - set(positions)
+    if unknown:
+        raise ValueError(f"Sensor metadata no longer matches loaded data: {sorted(unknown)}")
+    pd.DataFrame(position_rows, columns=["sensor", "sensor_position", "position_notes", "source_files"]).to_csv(
+        out_dir / "sensor_positions.csv", index=False)
+
     selected = bool(getattr(args, "period_start", None) or getattr(args, "period_end", None))
     restrict = selected and getattr(args, "restrict_analysis", False)
     if restrict:
@@ -981,7 +1008,7 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
         series = before[sensor]
         fault = series.isin(FAULT_VALUES) if not args.keep_fault_values else pd.Series(False, index=series.index)
         outside = ((series < args.valid_range[0]) | (series > args.valid_range[1])) if args.valid_range is not None else pd.Series(False, index=series.index)
-        cleaning.append({"sensor": sensor, "scope": "selected period" if restrict else "full record",
+        cleaning.append({"sensor": sensor, **positions[str(sensor)], "scope": "selected period" if restrict else "full record",
                          "non_null_before_filter": int(series.notna().sum()),
                          "fault_code_readings": int(fault.sum()), "out_of_range_readings": int(outside.sum()),
                          "removed_by_filter": int((fault | outside).sum()),
@@ -1026,7 +1053,9 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
     summary, traces = analyse(df, args.windows, args.mean_flag, args.limits,
                               args.min_coverage, args.max_gap_factor, write_rejected)
     if not summary.empty:
-        quality_cols = ["sensor", "window", "sampling_step", "n_windows_candidates", "n_windows",
+        for key in ("sensor_position", "position_notes"):
+            summary[key] = summary["sensor"].map(lambda sensor: positions[str(sensor)][key])
+        quality_cols = ["sensor", "sensor_position", "position_notes", "window", "sampling_step", "n_windows_candidates", "n_windows",
                         "n_windows_invalid", "n_windows_dropped_coverage", "n_windows_dropped_gap",
                         "pct_windows_invalid", "min_coverage", "maximum_allowed_gap", "coverage_pct", "largest_gap"]
         summary[quality_cols].to_csv(out_dir / "window_quality.csv", index=False)
@@ -1098,7 +1127,7 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
                      f"{getattr(args, 'period_end', None) or 'record end'} | "
                      f"Summary: {'selected period' if restrict else 'full record'}")
         make_plot(plot_df, plot_traces, args.limits, args.mean_flag, args.baseline,
-                  str(plot_path), humidity=humidity, quiet=quiet, period_title=title)
+                  str(plot_path), humidity=humidity, quiet=quiet, period_title=title, sensor_positions=positions)
     else:
         print("  ! No readings in the selected visualization period; plot skipped.")
 

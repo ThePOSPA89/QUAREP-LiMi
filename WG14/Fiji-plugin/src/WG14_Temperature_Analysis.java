@@ -18,6 +18,14 @@ public class WG14_Temperature_Analysis implements PlugIn {
     static final String[] MODES = {"Compare selected CSV files", "Merge selected files of ONE room",
         "Analyse every CSV in a folder separately", "Group folder CSVs by room and merge years"};
     static final String[] MODE_KEYS = {"compare", "merge", "per_file", "by_room"};
+    static final String[] SENSOR_POSITIONS = {
+        "Not specified", "Room ambient (reference location)", "Microscope table",
+        "Microscope stage / sample vicinity", "Inside microscope enclosure",
+        "Outside microscope enclosure", "Inside incubator", "Outside incubator",
+        "Near laser module", "Near electronics / power supply", "Near computer / workstation",
+        "Under microscope table", "Near HVAC supply vent", "Near HVAC return vent",
+        "Near door / entrance", "Near window / exterior wall", "Other (describe)"
+    };
     static final Set<String> LEGACY = new HashSet<String>(Arrays.asList(
         "window_delta_T_summary.csv", "sensor_window_delta_T_max.csv",
         "sliding_window_delta_T.csv", "temperature_humidity_correlation.csv"));
@@ -42,6 +50,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             settings.addStringField("Period end (optional)", "", 24);
             settings.addCheckbox("Choose start/end days from selected CSV files", false);
             settings.addCheckbox("Restrict statistical analysis to selected period too", false);
+            settings.addCheckbox("Record temperature sensor positions (optional metadata)", true);
             settings.addNumericField("Mean flag threshold (C; tentative)", 1.5, 2);
             settings.addNumericField("Plot baseline (C)", 23.0, 2);
             settings.addNumericField("Minimum coverage (%, provisional)", 95.0, 1);
@@ -65,6 +74,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             List<String> range = tokens(settings.getNextString());
             boolean chooseDays = settings.getNextBoolean();
             boolean restrictAnalysis = settings.getNextBoolean();
+            boolean recordPositions = settings.getNextBoolean();
             boolean keepFaults = settings.getNextBoolean(), humidity = settings.getNextBoolean(), sameRoom = settings.getNextBoolean();
             boolean openSummary = settings.getNextBoolean(), openChart = settings.getNextBoolean();
             if (python.isEmpty() || timeCol.isEmpty() || windows.isEmpty()) throw new IllegalArgumentException("Python executable, timestamp column and windows are required.");
@@ -83,6 +93,11 @@ public class WG14_Temperature_Analysis implements PlugIn {
                 if (chosen == null) return;
                 periodStart = chosen[0]; periodEnd = chosen[1];
             }
+            List<Map<String,Object>> sensorPositions = new ArrayList<Map<String,Object>>();
+            if (recordPositions) {
+                sensorPositions = chooseSensorPositions(python, timeCol, inputs, mode);
+                if (sensorPositions == null) return;
+            }
             File parent = chooseDirectory("Choose parent folder for WG14 results", inputs.get(0).getParentFile());
             if (parent == null) return;
             Path runDir = Files.createTempDirectory(parent.toPath(), "WG14_" + new SimpleDateFormat("yyyyMMdd_HHmmss").format(new Date()) + "_");
@@ -91,6 +106,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             for (File file : inputs) paths.add(file.getCanonicalPath());
             config.put("mode", MODE_KEYS[mode]); config.put("inputs", paths);
             config.put("windows", windows); config.put("limits", limits); config.put("time_col", timeCol);
+            config.put("sensor_positions", sensorPositions);
             config.put("period_start", periodStart); config.put("period_end", periodEnd); config.put("restrict_analysis", restrictAnalysis);
             config.put("mean_flag", mean); config.put("baseline", baseline); config.put("min_coverage", coverage); config.put("max_gap_factor", maxGap);
             config.put("valid_range", bounds); config.put("keep_fault_values", keepFaults);
@@ -99,6 +115,112 @@ public class WG14_Temperature_Analysis implements PlugIn {
             Prefs.set("wg14.python", python);
             launch(python, runDir, openSummary, openChart);
         } catch (Exception ex) { IJ.error(TITLE, ex.getClass().getSimpleName() + ": " + ex.getMessage()); }
+    }
+
+    /** Discover actual analysis channels, including renamed duplicate channel IDs. */
+    static List<Map<String,Object>> chooseSensorPositions(String python, String timeCol,
+                                                         List<File> inputs, int mode) throws Exception {
+        Path tmp = Files.createTempDirectory("wg14-sensors-");
+        try {
+            Map<String,Object> request = new LinkedHashMap<String,Object>();
+            List<String> paths = new ArrayList<String>();
+            for (File file : inputs) paths.add(file.getCanonicalPath());
+            request.put("inputs", paths); request.put("time_col", timeCol);
+            request.put("mode", MODE_KEYS[mode]); request.put("scan_sensors_only", true);
+            Files.write(tmp.resolve("wg14_run.json"), json(request).getBytes(StandardCharsets.UTF_8));
+            final JDialog progress = new JDialog(IJ.getInstance(), "Reading sensor channels", true);
+            JPanel content = new JPanel(); content.setBorder(BorderFactory.createEmptyBorder(15,15,15,15));
+            content.add(new JLabel("Identifying temperature sensors..."));
+            final AtomicBoolean cancel = new AtomicBoolean(false);
+            JButton stop = new JButton("Cancel");
+            stop.addActionListener(e -> {cancel.set(true); stop.setEnabled(false);});
+            content.add(stop);
+            progress.setContentPane(content); progress.setDefaultCloseOperation(JDialog.DO_NOTHING_ON_CLOSE);
+            progress.pack(); progress.setLocationRelativeTo(IJ.getInstance());
+            SwingWorker<Integer,Void> worker = new SwingWorker<Integer,Void>() {
+                protected Integer doInBackground() throws Exception {
+                    return WG14_Temperature_Analysis.execute(python, tmp, cancel, false);
+                }
+                protected void done() { progress.dispose(); }
+            };
+            SwingUtilities.invokeLater(() -> worker.execute());
+            progress.setVisible(true);
+            int code = worker.get();
+            if (code == 130) return null;
+            Path list = tmp.resolve("available_sensors.txt");
+            if (code != 0 || !Files.isRegularFile(list)) {
+                String log = Files.exists(tmp.resolve("run.log")) ?
+                    new String(Files.readAllBytes(tmp.resolve("run.log")), StandardCharsets.UTF_8) : "";
+                IJ.showMessage(TITLE, "No temperature sensors could be identified. Continuing without position metadata.\n" + log);
+                return new ArrayList<Map<String,Object>>();
+            }
+            List<Map<String,Object>> result = new ArrayList<Map<String,Object>>();
+            List<JComboBox<String>> choices = new ArrayList<JComboBox<String>>();
+            List<JTextField> notes = new ArrayList<JTextField>();
+            JPanel rows = new JPanel(); rows.setLayout(new BoxLayout(rows, BoxLayout.Y_AXIS));
+            for (String line : Files.readAllLines(list, StandardCharsets.UTF_8)) {
+                String[] parts = line.split("\\t", -1);
+                if (parts.length != 4) continue;
+                String group = decodeSensorField(parts[1]), sensor = decodeSensorField(parts[2]);
+                String sources = decodeSensorField(parts[3]);
+                Map<String,Object> item = new LinkedHashMap<String,Object>();
+                item.put("group_number", Integer.parseInt(parts[0])); item.put("sensor", sensor);
+                result.add(item);
+                JPanel row = new JPanel(); row.setLayout(new BoxLayout(row, BoxLayout.Y_AXIS));
+                row.setBorder(BorderFactory.createEmptyBorder(5, 6, 8, 6));
+                JLabel label = new JLabel("Group " + parts[0] + " / " + sensor + (group.equals(sensor) ? "" : " (" + group + ")"));
+                label.setToolTipText(sources); row.add(label);
+                String sourceLabel = sources.length() > 85 ? "..." + sources.substring(sources.length() - 82) : sources;
+                JLabel source = new JLabel(sourceLabel); source.setToolTipText(sources); row.add(source);
+                JComboBox<String> position = new JComboBox<String>(SENSOR_POSITIONS);
+                position.setAlignmentX(0.0f); row.add(position); choices.add(position);
+                JTextField detail = new JTextField(32);
+                detail.setToolTipText("Optional: e.g. height above table, distance from microscope, air or surface contact, exact module.");
+                JPanel noteRow = new JPanel(new java.awt.BorderLayout(5,0));
+                noteRow.add(new JLabel("Details (optional):"), java.awt.BorderLayout.WEST);
+                noteRow.add(detail, java.awt.BorderLayout.CENTER);
+                noteRow.setAlignmentX(0.0f); row.add(noteRow); notes.add(detail);
+                row.setAlignmentX(0.0f); rows.add(row);
+            }
+            if (result.isEmpty()) return result;
+            JPanel dialog = new JPanel(new java.awt.BorderLayout(5,8));
+            JPanel header = new JPanel(); header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
+            header.add(new JLabel("Select the physical position of each temperature sensor."));
+            header.add(new JLabel("Optional metadata only; does not change calculation or limits."));
+            if (mode == 1 || mode == 3)
+                header.add(new JLabel("Merged files must describe the same physical measurement location."));
+            JPanel bulk = new JPanel(new java.awt.FlowLayout(java.awt.FlowLayout.LEFT,0,0));
+            JComboBox<String> all = new JComboBox<String>(SENSOR_POSITIONS);
+            JButton apply = new JButton("Apply position to all");
+            apply.addActionListener(e -> { for (JComboBox<String> box : choices) box.setSelectedItem(all.getSelectedItem()); });
+            bulk.add(all); bulk.add(apply); header.add(bulk);
+            dialog.add(header, java.awt.BorderLayout.NORTH);
+            JScrollPane scroll = new JScrollPane(rows);
+            scroll.setPreferredSize(new java.awt.Dimension(610, Math.min(440, Math.max(140, result.size() * 110))));
+            dialog.add(scroll, java.awt.BorderLayout.CENTER);
+            while (true) {
+                if (JOptionPane.showConfirmDialog(IJ.getInstance(), dialog, TITLE + " - Sensor positions",
+                        JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE) != JOptionPane.OK_OPTION) return null;
+                boolean missingDetail = false;
+                for (int i = 0; i < result.size(); i++) {
+                    String position = (String)choices.get(i).getSelectedItem();
+                    String detail = notes.get(i).getText().trim();
+                    if ("Other (describe)".equals(position) && detail.isEmpty()) missingDetail = true;
+                    result.get(i).put("sensor_position", position);
+                    result.get(i).put("position_notes", detail);
+                }
+                if (!missingDetail) return result;
+                IJ.showMessage(TITLE, "Please describe each sensor position selected as Other.");
+            }
+        } finally {
+            try (java.util.stream.Stream<Path> files = Files.walk(tmp)) {
+                files.sorted(Comparator.reverseOrder()).forEach(p -> {try { Files.deleteIfExists(p); } catch (IOException ignored) {}});
+            }
+        }
+    }
+
+    static String decodeSensorField(String value) {
+        return new String(Base64.getDecoder().decode(value), StandardCharsets.UTF_8);
     }
 
     /** Read actual calendar days with the bundled Python parser, not a second CSV parser. */
