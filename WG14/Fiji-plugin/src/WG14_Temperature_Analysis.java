@@ -57,6 +57,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             } else {
                 settings.addCheckbox("Record temperature sensor positions (optional metadata)", true);
             }
+            settings.addNumericField("PDF medium warning (% of supplied limit)", 80.0, 1);
             settings.addNumericField("Mean flag threshold (C; tentative)", 1.5, 2);
             settings.addNumericField("Plot baseline (C)", 23.0, 2);
             settings.addNumericField("Minimum coverage (%, provisional)", 95.0, 1);
@@ -70,6 +71,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             settings.addCheckbox("Open combined summary in ImageJ", false);
             settings.addCheckbox("Open data quality report in ImageJ", false);
             settings.addCheckbox("Open overview chart in ImageJ", false);
+            settings.addCheckbox("Open PDF report after analysis", false);
             settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nDates: YYYY-MM-DD, YYYY/MM/DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS].\nChoose CSV days to open a date picker after this dialog.\nBlank bounds use the full record; date-only end or 24:00 includes the whole day.\nBy default the period affects detailed plots only, not the summary or overview.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
             settings.showDialog();
             if (settings.wasCanceled()) return;
@@ -78,6 +80,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             List<String> limits = tokens(settings.getNextString());
             String timeCol = settings.getNextString().trim();
             String periodStart = settings.getNextString().trim(), periodEnd = settings.getNextString().trim();
+            double warningFraction = settings.getNextNumber() / 100.0;
             double mean = settings.getNextNumber(), baseline = settings.getNextNumber();
             double coverage = settings.getNextNumber() / 100.0, maxGap = settings.getNextNumber();
             String singlePosition = singleCsv ? settings.getNextChoice() : "Not specified";
@@ -89,7 +92,9 @@ public class WG14_Temperature_Analysis implements PlugIn {
             boolean keepFaults = settings.getNextBoolean(), humidity = settings.getNextBoolean(), sameRoom = settings.getNextBoolean();
             int detailedPlotMode = settings.getNextChoiceIndex();
             boolean openSummary = settings.getNextBoolean(), openQuality = settings.getNextBoolean(), openChart = settings.getNextBoolean();
+            boolean openPdf = settings.getNextBoolean();
             if (python.isEmpty() || timeCol.isEmpty() || windows.isEmpty()) throw new IllegalArgumentException("Python executable, timestamp column and windows are required.");
+            if (!Double.isFinite(warningFraction) || warningFraction <= 0 || warningFraction >= 1) throw new IllegalArgumentException("Warning percentage must be between 0 and 100 (exclusive).");
             if (!Double.isFinite(mean) || mean < 0 || !Double.isFinite(baseline) || !Double.isFinite(coverage) || coverage <= 0 || coverage > 1 || !Double.isFinite(maxGap) || maxGap < 1)
                 throw new IllegalArgumentException("Enter finite settings; mean threshold >= 0, coverage > 0 and <= 100%, maximum gap >= 1 sample step.");
             if (range.size() != 0 && range.size() != 2) throw new IllegalArgumentException("Valid range must be blank or two numbers, e.g. 5 40.");
@@ -127,12 +132,13 @@ public class WG14_Temperature_Analysis implements PlugIn {
                 config.put("single_csv_position", position);
             }
             config.put("period_start", periodStart); config.put("period_end", periodEnd); config.put("restrict_analysis", restrictAnalysis);
+            config.put("warning_fraction", warningFraction);
             config.put("mean_flag", mean); config.put("baseline", baseline); config.put("min_coverage", coverage); config.put("max_gap_factor", maxGap);
             config.put("valid_range", bounds); config.put("keep_fault_values", keepFaults);
             config.put("with_humidity", humidity); config.put("same_room", sameRoom);
             Files.write(runDir.resolve("wg14_run.json"), json(config).getBytes(StandardCharsets.UTF_8));
             Prefs.set("wg14.python", python);
-            launch(python, runDir, detailedPlotMode, openSummary, openQuality, openChart);
+            launch(python, runDir, detailedPlotMode, openSummary, openQuality, openChart, openPdf);
         } catch (Exception ex) { IJ.error(TITLE, ex.getClass().getSimpleName() + ": " + ex.getMessage()); }
     }
 
@@ -359,7 +365,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
     }
 
     static void launch(final String python, final Path runDir, final int detailedPlotMode,
-                       final boolean openSummary, final boolean openQuality, final boolean openChart) {
+                       final boolean openSummary, final boolean openQuality, final boolean openChart, final boolean openPdf) {
         final AtomicBoolean cancel = new AtomicBoolean(false);
         final JDialog progress = new JDialog(IJ.getInstance(), TITLE, false);
         JPanel panel = new JPanel(); panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
@@ -390,6 +396,10 @@ public class WG14_Temperature_Analysis implements PlugIn {
                     if (openSummary && Files.exists(runDir.resolve("all_groups_dT_summary.csv"))) IJ.open(runDir.resolve("all_groups_dT_summary.csv").toString());
                     if (openQuality && Files.exists(runDir.resolve("all_groups_input_data_quality.csv"))) IJ.open(runDir.resolve("all_groups_input_data_quality.csv").toString());
                     if (openChart && Files.exists(runDir.resolve("all_groups_dT_overview.png"))) IJ.open(runDir.resolve("all_groups_dT_overview.png").toString());
+                    if (openPdf && Files.isRegularFile(runDir.resolve("WG14_Room_Temperature_Report.pdf"))) {
+                        try { java.awt.Desktop.getDesktop().open(runDir.resolve("WG14_Room_Temperature_Report.pdf").toFile()); }
+                        catch (Exception ex) { IJ.log("PDF saved; could not open the system PDF viewer: " + ex.getMessage()); }
+                    }
                     // Open the detailed temperature/DeltaT figure last, so it remains in front.
                     if (detailedPlotMode != 2) {
                         List<Path> plots = detailedPlots(runDir);
@@ -408,7 +418,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
     /** Shared by the GUI and headless integration checks; no shell is invoked. */
     static int execute(String python, Path runDir, AtomicBoolean cancelled, boolean logToImageJ) throws Exception {
         Path engineDir = Files.createDirectories(runDir.resolve("engine"));
-        for (String name : Arrays.asList("wg14_engine.py", "wg14_bridge.py")) {
+        for (String name : Arrays.asList("wg14_engine.py", "wg14_bridge.py", "wg14_report.py")) {
             try (InputStream stream = WG14_Temperature_Analysis.class.getResourceAsStream("/" + name)) {
                 if (stream == null) throw new IOException("Missing bundled resource: " + name);
                 Files.copy(stream, engineDir.resolve(name), StandardCopyOption.REPLACE_EXISTING);

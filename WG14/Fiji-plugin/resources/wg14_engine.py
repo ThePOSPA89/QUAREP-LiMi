@@ -364,6 +364,19 @@ def time_window_delta_t(series, width, step, min_coverage=0.95, max_gap_factor=3
     return delta, int(complete_span.sum()), int((complete_span & gap_bad).sum()), int((complete_span & coverage_bad).sum())
 
 
+def severity_counts(valid, limit, warning_fraction=0.8):
+    """Descriptive screening relative to an explicitly supplied limit, not a standard."""
+    if len(valid) == 0:
+        return "Not assessable", None, None, None
+    if limit is None:
+        return "No limit supplied", None, None, None
+    # Match the existing compliance comparison; classify before rounding.
+    high = int((valid > limit).sum())
+    medium = int(((valid > warning_fraction * limit) & (valid <= limit)).sum())
+    ok = len(valid) - high - medium
+    return ("High" if high else "Medium" if medium else "OK"), ok, medium, high
+
+
 def analyse(
     df: pd.DataFrame,
     windows: list[str],
@@ -372,6 +385,7 @@ def analyse(
     min_coverage: float = 0.95,
     max_gap_factor: float = 3.0,
     rejected_callback=None,
+    warning_fraction: float = 0.8,
 ) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
     """Run the sliding-window analysis for each sensor and window width.
 
@@ -393,6 +407,8 @@ def analyse(
         raise ValueError('min_coverage must be in (0, 1]')
     if not np.isfinite(max_gap_factor) or max_gap_factor < 1:
         raise ValueError('max_gap_factor must be finite and >= 1')
+    if not np.isfinite(warning_fraction) or not 0 < warning_fraction < 1:
+        raise ValueError('warning_fraction must be between 0 and 1 (exclusive)')
     limits = limits or {}
     rows = []
     traces: dict[str, pd.DataFrame] = {}
@@ -426,6 +442,7 @@ def analyse(
             per_sensor[sensor] = dT
             valid = dT.dropna()
             has = len(valid) > 0
+            severity, n_ok, n_medium, n_high = severity_counts(valid, limit, warning_fraction)
             rows.append({
                 "sensor": sensor,
                 "window": w_label,
@@ -448,6 +465,12 @@ def analyse(
                 "max_gap_factor": max_gap_factor,
                 "maximum_allowed_gap": step * max_gap_factor,
                 "limit_C": limit,
+                "severity": severity,
+                "warning_fraction": warning_fraction,
+                "warning_level_C": warning_fraction * limit if limit is not None else np.nan,
+                "n_windows_ok": n_ok,
+                "n_windows_medium": n_medium,
+                "n_windows_high": n_high,
                 "pct_windows_gt_limit": (round(100.0 * float((valid > limit).mean()), 2)
                                          if has and limit is not None else np.nan),
                 "compliant": (bool(valid.max() <= limit)
@@ -1052,7 +1075,8 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
         rows.insert(1, "window", label)
         rows.to_csv(rejected_path, mode="a", index=False, header=False)
     summary, traces = analyse(df, args.windows, args.mean_flag, args.limits,
-                              args.min_coverage, args.max_gap_factor, write_rejected)
+                              args.min_coverage, args.max_gap_factor, write_rejected,
+                              getattr(args, "warning_fraction", 0.8))
     if not summary.empty:
         for key in ("sensor_position", "position_notes"):
             summary[key] = summary["sensor"].map(lambda sensor: positions[str(sensor)][key])

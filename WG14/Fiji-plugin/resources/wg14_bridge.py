@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 import matplotlib
 import wg14_engine as engine
+import wg14_report
 from argparse import Namespace
 
 
@@ -37,6 +38,9 @@ def validate(config):
     engine.period_bounds(config["period_start"], config["period_end"])
     if not isinstance(config["restrict_analysis"], bool):
         raise ValueError("restrict_analysis must be true or false")
+    config.setdefault("warning_fraction", 0.8)
+    if not np.isfinite(config["warning_fraction"]) or not 0 < config["warning_fraction"] < 1:
+        raise ValueError("Warning threshold must be between 0 and 100 percent (exclusive).")
     config.setdefault("min_coverage", 0.95)
     config.setdefault("max_gap_factor", 3.0)
     for key in ("min_coverage", "max_gap_factor", "mean_flag", "baseline"):
@@ -162,7 +166,7 @@ def main(config_path):
         single_position = {"sensor_position": position.strip(), "position_notes": notes.strip()}
     out = config_path.parent
     manifest = {
-        "plugin_version": "1.4.2-dev",
+        "plugin_version": "1.5.0-dev",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "versions": {"python": platform.python_version(), "numpy": np.__version__,
                      "pandas": pd.__version__, "matplotlib": matplotlib.__version__},
@@ -199,6 +203,7 @@ def main(config_path):
             if not summary.empty:
                 summary.insert(0, "group", name)
                 summary.insert(1, "source_files", ";".join(str(p) for p in files))
+                summary["output_directory"] = stem
                 collected.append(summary)
                 for _, row in summary.iterrows():
                     if row["n_windows"] == 0:
@@ -237,6 +242,7 @@ def main(config_path):
                 tables.append(table)
         if tables:
             pd.concat(tables, ignore_index=True).to_csv(out / ("all_groups_" + filename), index=False)
+    combined = pd.DataFrame()
     if collected:
         combined = pd.concat(collected, ignore_index=True)
         combined.to_csv(out / "all_groups_dT_summary.csv", index=False)
@@ -247,6 +253,16 @@ def main(config_path):
     empty = sum(job["status"] == "no_valid_windows" for job in manifest["jobs"])
     manifest.update(finished_utc=datetime.now(timezone.utc).isoformat(),
                     status="partial_failure" if failed else ("no_valid_windows" if not usable else ("completed_with_skips" if empty else "completed")))
+    try:
+        report = wg14_report.create_report(out, manifest, combined)
+        manifest["pdf_report"] = report.name
+        print(f"PDF report -> {report}")
+    except Exception as exc:
+        manifest["pdf_report_error"] = f"{type(exc).__name__}: {exc}"
+        traceback.print_exc()
+        save_manifest()
+        print("Analysis files saved, but PDF report generation failed.", flush=True)
+        return 2
     save_manifest()
     print("Finished: %d usable, %d failed, %d without valid windows.\nResults: %s" %
           (usable, failed, empty, out), flush=True)
