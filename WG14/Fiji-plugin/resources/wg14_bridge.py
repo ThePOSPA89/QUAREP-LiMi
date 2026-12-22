@@ -72,13 +72,34 @@ def plan_jobs(paths, mode):
     return [(room, files, room) for room, files in engine.group_by_room(paths).items()]
 
 
+def scan_days(config, destination):
+    """Use the same CSV and timestamp parser as the analysis; return dates only."""
+    days = set()
+    for path in config["inputs"]:
+        try:
+            frame = engine.read_csv_tolerant(path)
+            col = engine._find_time_col(frame, config["time_col"])
+            if col is None:
+                raise ValueError("No timestamp column found")
+            stamps = pd.to_datetime(frame[col], errors="coerce").dropna()
+            days.update(stamps.dt.strftime("%Y-%m-%d").unique())
+        except Exception as exc:
+            print(f"  ! Could not scan dates in {Path(path).name}: {exc}")
+    (destination / "available_days.txt").write_text(
+        "".join(day + "\n" for day in sorted(days)), encoding="utf-8")
+    print(f"Found {len(days)} distinct recording days.")
+    return 0 if days else 3
+
+
 def main(config_path):
     config_path = Path(config_path).resolve()
     config = json.loads(config_path.read_text(encoding="utf-8"))
+    if config.get("scan_days_only") is True:
+        return scan_days(config, config_path.parent)
     paths, args = validate(config)
     out = config_path.parent
     manifest = {
-        "plugin_version": "1.2.2-dev",
+        "plugin_version": "1.3.0-dev",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "versions": {"python": platform.python_version(), "numpy": np.__version__,
                      "pandas": pd.__version__, "matplotlib": matplotlib.__version__},
@@ -141,6 +162,17 @@ def main(config_path):
         save_manifest()
         sys.stdout.flush()
 
+    # Consolidate quality summaries even for groups without valid analysis windows.
+    for filename in ("input_data_quality.csv", "reading_quality.csv", "window_quality.csv"):
+        tables = []
+        for job in manifest["jobs"]:
+            report = out / job["output_directory"] / filename
+            if report.is_file():
+                table = pd.read_csv(report)
+                table.insert(0, "group", job["group"])
+                tables.append(table)
+        if tables:
+            pd.concat(tables, ignore_index=True).to_csv(out / ("all_groups_" + filename), index=False)
     if collected:
         combined = pd.concat(collected, ignore_index=True)
         combined.to_csv(out / "all_groups_dT_summary.csv", index=False)

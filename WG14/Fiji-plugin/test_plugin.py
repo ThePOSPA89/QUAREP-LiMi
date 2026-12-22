@@ -195,7 +195,7 @@ class LauncherChecks(unittest.TestCase):
                 lo, hi = engine.period_bounds(start, end)
                 self.assertEqual(lo, pd.Timestamp("2024-01-01"))
                 self.assertEqual(hi, pd.Timestamp("2024-01-01 23:59:59.999999999"))
-        lo, hi = engine.period_bounds("2022.01.01. 06:05", "2022.01.02. 24:00")
+        lo, hi = engine.period_bounds("2022/01/01 06:05", "2022/01/02 24:00")
         self.assertEqual(lo, pd.Timestamp("2022-01-01 06:05"))
         self.assertEqual(hi, pd.Timestamp("2022-01-02 23:59:59.999999999"))
         self.assertEqual(engine.period_bounds("2024.1.1", "2024.1.1.")[0], pd.Timestamp("2024-01-01"))
@@ -208,10 +208,50 @@ class LauncherChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Period start: invalid value"):
             engine.period_bounds("2024-01-01 24:00", "")
         code, manifest, out, log = self.run_plugin(inputs=[self.input1],
-            windows=["1h"], limits=[], period_start="2024.01.01. 06:00",
-            period_end="2024.01.01. 12:00", restrict_analysis=True)
+            windows=["1h"], limits=[], period_start="2024/01/01 06:00",
+            period_end="2024/01/01 12:00", restrict_analysis=True)
         self.assertEqual(code, 0, log)
         self.assertEqual(pd.read_csv(out / "all_groups_dT_summary.csv").iloc[0].n_windows, 61)
+
+    def test_quality_report_and_day_scan(self):
+        path = self.folder / "quality.csv"
+        index = pd.date_range("2024-01-01", periods=30, freq="5min")
+        # Duplicate a timestamp, then return to the original sequence; remove
+        # two consecutive observations, and add an invalid timestamp.
+        rows = [(t.strftime("%Y/%m/%d %H:%M"), 20 + i/100) for i,t in enumerate(index)
+                if i not in (15, 16)]
+        rows.insert(10, (rows[5][0], 24))
+        rows.append(("not a timestamp", 22))
+        rows.append(("2024/01/03 00:00", 60))
+        pd.DataFrame(rows, columns=["Time", "Temperature(C)"]).to_csv(path, index=False)
+        code, manifest, out, log = self.run_plugin(inputs=[path], windows=["1h"], limits=[])
+        self.assertEqual(code, 0, log)
+        audit = pd.read_csv(out / "all_groups_input_data_quality.csv").iloc[0]
+        self.assertEqual(audit.duplicate_timestamp_rows, 1)
+        self.assertEqual(audit.backward_clock_steps, 1)
+        self.assertEqual(audit.invalid_timestamps, 1)
+        self.assertGreater(audit.irregular_intervals, 0)
+        clean = pd.read_csv(out / "all_groups_reading_quality.csv").iloc[0]
+        self.assertEqual(clean.removed_by_filter, 1)
+        events = pd.read_csv(next(out.glob("*/input_quality_events.csv")))
+        self.assertTrue({"duplicate_timestamp", "backward_clock_step", "invalid_timestamp",
+                         "irregular_interval"}.issubset(set(events.event)))
+        rejected = pd.read_csv(next(out.glob("*/rejected_windows.csv")))
+        quality = pd.read_csv(out / "all_groups_window_quality.csv").iloc[0]
+        self.assertEqual(len(rejected), quality.n_windows_invalid)
+        self.assertGreater(len(rejected), 0)
+        self.assertTrue((rejected.insufficient_coverage | rejected.excessive_gap).all())
+        scan_dir = self.folder / "scan"
+        scan_dir.mkdir()
+        (scan_dir / "wg14_run.json").write_text(json.dumps({
+            "scan_days_only": True, "inputs": [str(path)], "time_col": "timestamp"
+        }), encoding="utf-8")
+        run = subprocess.run(["java", "-Djava.awt.headless=true", "-cp", CLASSPATH,
+                              "WG14_Temperature_Analysis", "--run", sys.executable, str(scan_dir)],
+                             capture_output=True, text=True, timeout=90)
+        self.assertEqual(run.returncode, 0, (scan_dir / "run.log").read_text())
+        self.assertEqual((scan_dir / "available_days.txt").read_text().splitlines(),
+                         ["2024-01-01", "2024-01-03"])
 
     def test_period_selection(self):
         # 6 hours at five-minute intervals = 73 samples; 61 one-hour windows.

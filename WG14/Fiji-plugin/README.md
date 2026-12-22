@@ -66,7 +66,7 @@ Defaults: windows `1h 12h 24h`, mean flag `1.5 C`,
 plot baseline `23 C`, minimum coverage 95%, maximum gap 3 inferred sample steps. The mean flag is tentative. The plot's
 baseline band is a visual reference, not a vendor compliance test.
 
-**Optional period selection:** Enter a start and/or end as `YYYY-MM-DD` or
+**Optional period selection:** Enter a start and/or end as `YYYY-MM-DD`, `YYYY/MM/DD` or
 `DD.MM.YYYY` or `YYYY.MM.DD.` (with optional trailing dot), optionally followed by `HH:MM[:SS]` (e.g. `31.07.2025 18:00`), using the same clock as the logger. An end date without
 an explicit time (or with `24:00`) includes the whole day, excluding the next midnight. Leave both blank for the whole record.
 By default only detailed temperature, DeltaT, humidity, worst-event and heatmap
@@ -97,6 +97,40 @@ Select a parent output directory. The plugin creates a fresh `WG14_<date>_<time>
 directory for each run, preserving inputs and avoiding overwriting previous runs.
 The progress dialog has a Cancel button. Cancellation can leave partial outputs;
 `launcher_status.txt` records the cancellation, even if `manifest.json` is unfinished.
+
+### Choose available recording days
+
+Enable **Choose start/end days from selected CSV files** to open a second dialog
+with start/end dropdowns containing only distinct days found in the selected CSV
+files. The union of days is used across inputs; a day may be partially recorded.
+Optional times refine the chosen days. Choosing no day preserves the manual
+bound from Settings; selecting a day replaces that bound. Blank times include
+the entire day. The scan is local, uses the analysis timestamp parser, and
+does not upload input data.
+
+### Data quality reports
+
+Each group has the following CSV files, and the three summary reports are also
+combined across groups:
+
+* `input_data_quality.csv`: full-file audit before sorting and deduplication,
+  including parsed rows, invalid timestamps, repeated timestamps, backward
+  clock steps in acquisition order, inferred median interval and irregular intervals.
+* `input_quality_events.csv`: timestamp and parsed-row details for those events;
+  a backward step may indicate a clock change or out-of-order export, not proof
+  of a logger reset. Any non-median interval is flagged, not necessarily invalid.
+* `reading_quality.csv`: retained and excluded measurements by sensor and
+  analysis scope, including logger fault and valid-range filters.
+* `window_quality.csv`: candidate, valid and invalid window counts, with reasons.
+* `rejected_windows.csv`: one row per invalid candidate window, with bounds,
+  observed/expected counts, coverage and gap/coverage failure flags. Reasons
+  may overlap. Incomplete windows at the start of the record are not candidates.
+
+The reports do not silently correct the logger clock or change the established
+fixed-time DeltaT calculation. Duplicate handling remains unchanged (first
+retained timestamp for ordinary files; tidy input uses its existing pivot).
+The input audit refers to full files even when statistical analysis is restricted.
+The data quality summary opens in ImageJ at the end of the run.
 
 ## Results
 

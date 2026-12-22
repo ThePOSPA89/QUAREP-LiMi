@@ -323,7 +323,7 @@ def sensor_quality(series: pd.Series, step: pd.Timedelta) -> dict:
 # ----------------------------------------------------------------------
 # Core sliding-window DeltaT
 # ----------------------------------------------------------------------
-def time_window_delta_t(series, width, step, min_coverage=0.95, max_gap_factor=3.0):
+def time_window_delta_t(series, width, step, min_coverage=0.95, max_gap_factor=3.0, rejected_callback=None):
     """Trailing closed windows [end-width,end], ending at observed timestamps.
 
     Return masked delta and candidate/gap/coverage counts. Rejection reasons
@@ -342,6 +342,18 @@ def time_window_delta_t(series, width, step, min_coverage=0.95, max_gap_factor=3
     gap_bad = ((bad[end] - bad[left]) > 0) | (times[left] - starts > allowed_gap)
     coverage_bad = (count < 2) | (count < min_coverage * expected)
     valid = complete_span & ~gap_bad & ~coverage_bad
+    if rejected_callback is not None:
+        reject = complete_span & ~valid
+        if reject.any():
+            rejected_callback(pd.DataFrame({
+                "window_start": series.index[reject] - width,
+                "window_end": series.index[reject],
+                "observed_readings": count[reject],
+                "expected_readings": expected,
+                "coverage_pct": 100.0 * count[reject] / expected,
+                "insufficient_coverage": coverage_bad[reject],
+                "excessive_gap": gap_bad[reject],
+            }))
     rolling = series.rolling(width, closed='both', min_periods=2)
     delta = (rolling.max() - rolling.min()).where(valid)
     return delta, int(complete_span.sum()), int((complete_span & gap_bad).sum()), int((complete_span & coverage_bad).sum())
@@ -354,6 +366,7 @@ def analyse(
     limits: dict[str, float] | None = None,
     min_coverage: float = 0.95,
     max_gap_factor: float = 3.0,
+    rejected_callback=None,
 ) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
     """Run the sliding-window analysis for each sensor and window width.
 
@@ -402,7 +415,8 @@ def analyse(
                 print(f"  ! {sensor} @ {w_label}: window smaller than sampling step; skipping.")
                 continue
             dT, candidates, dropped, coverage_dropped = time_window_delta_t(
-                series, w, step, min_coverage, max_gap_factor)
+                series, w, step, min_coverage, max_gap_factor,
+                (lambda rows: rejected_callback(sensor, w_label, rows)) if rejected_callback else None)
 
             per_sensor[sensor] = dT
             valid = dT.dropna()
@@ -811,13 +825,13 @@ def period_bounds(start=None, end=None):
         field = "Period end" if is_end else "Period start"
         if value is None or (isinstance(value, str) and not value.strip()):
             return None
-        error = (f"{field}: invalid value {value!r}. Use YYYY-MM-DD, DD.MM.YYYY or YYYY.MM.DD.,  "
+        error = (f"{field}: invalid value {value!r}. Use YYYY-MM-DD, YYYY/MM/DD, DD.MM.YYYY or YYYY.MM.DD., "
                  "optionally followed by HH:MM[:SS]. Example: 2025-07-31 18:00. "
                  "For the entire last day, enter the date only.")
         if not isinstance(value, str):
             raise ValueError(error)
         match = re.fullmatch(
-            r"(?P<date>\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\.\d{1,2}\.\d{4}\.?|\d{4}\.\d{1,2}\.\d{1,2}\.?)"
+            r"(?P<date>\d{4}-\d{1,2}-\d{1,2}|\d{4}/\d{1,2}/\d{1,2}|\d{1,2}\.\d{1,2}\.\d{4}\.?|\d{4}\.\d{1,2}\.\d{1,2}\.?)"
             r"(?:(?:\s+|T|,\s*)(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?)?",
             value.strip())
         if not match:
@@ -830,7 +844,7 @@ def period_bounds(start=None, end=None):
             else:
                 day, month, year = map(int, parts)
         else:
-            year, month, day = map(int, date.split("-"))
+            year, month, day = map(int, re.split(r"[-/]", date))
         try:
             ts = pd.Timestamp(year=year, month=month, day=day)
             if match["h"] is None:
@@ -870,6 +884,72 @@ def select_period(frame, args):
     return frame.loc[mask]
 
 
+def audit_input(path, time_col="timestamp"):
+    """Audit the original row order before sorting/deduplication (full input)."""
+    frame = read_csv_tolerant(path)
+    col = _find_time_col(frame, time_col)
+    if col is None:
+        raise ValueError(f"{path}: no timestamp column")
+    stamps = pd.to_datetime(frame[col], errors="coerce")
+    by_norm = {_norm(c): c for c in frame.columns}
+    tidy = "sensorid" in by_norm and any(_matches(c, ("temperaturec", "temperature")) for c in frame.columns)
+    groups = frame.groupby(by_norm["sensorid"], sort=False, dropna=False).indices if tidy else {"": np.arange(len(frame))}
+    rows, events = [], []
+    days = set()
+    for sensor, positions in groups.items():
+        stamps_group = stamps.iloc[positions]
+        valid = stamps_group.dropna()
+        days.update(valid.dt.strftime("%Y-%m-%d").unique())
+        unique = pd.DatetimeIndex(valid.unique()).sort_values()
+        step = infer_step(unique) if len(unique) >= 2 else None
+        delta = valid.diff()
+        duplicates = valid.duplicated(keep="first")
+        backwards = delta < pd.Timedelta(0)
+        gaps = unique.to_series().diff().dropna()
+        irregular = gaps[gaps != step] if step is not None else gaps.iloc[:0]
+        rows.append({
+            "source_file": str(path), "sensor_id": str(sensor), "scope": "full input before cleaning",
+            "parsed_rows": len(positions), "invalid_timestamps": int(stamps_group.isna().sum()),
+            "duplicate_timestamp_rows": int(duplicates.sum()), "backward_clock_steps": int(backwards.sum()),
+            "unique_timestamps": len(unique), "first_timestamp": unique[0] if len(unique) else None,
+            "last_timestamp": unique[-1] if len(unique) else None, "median_interval": step,
+            "irregular_intervals": len(irregular), "largest_interval": gaps.max() if len(gaps) else None,
+        })
+        def row_events(mask, kind):
+            for idx in mask.index[mask]:
+                events.append({"source_file": str(path), "sensor_id": str(sensor), "event": kind,
+                               "parsed_row": int(idx) + 1, "timestamp": frame.loc[idx, col],
+                               "interval": str(delta.get(idx, "")) if kind == "backward_clock_step" else ""})
+        row_events(stamps_group.isna(), "invalid_timestamp")
+        row_events(duplicates, "duplicate_timestamp")
+        row_events(backwards, "backward_clock_step")
+        for timestamp, gap in irregular.items():
+            events.append({"source_file": str(path), "sensor_id": str(sensor), "event": "irregular_interval",
+                           "parsed_row": None, "timestamp": timestamp, "interval": str(gap)})
+    return rows, events, days
+
+
+def write_input_quality(paths, out_dir, time_col):
+    rows, events = [], []
+    for path in paths:
+        try:
+            r, e, _ = audit_input(path, time_col)
+            rows.extend(r)
+            events.extend(e)
+        except Exception as exc:
+            rows.append({"source_file": str(path), "audit_error": str(exc)})
+    pd.DataFrame(rows).to_csv(out_dir / "input_data_quality.csv", index=False)
+    pd.DataFrame(events, columns=["source_file", "sensor_id", "event", "parsed_row",
+                                 "timestamp", "interval"]).to_csv(out_dir / "input_quality_events.csv", index=False)
+    for row in rows:
+        if "audit_error" in row:
+            print(f"  ! Quality audit failed: {row['source_file']}: {row['audit_error']}")
+        elif any(row[k] for k in ("invalid_timestamps", "duplicate_timestamp_rows", "backward_clock_steps", "irregular_intervals")):
+            print(f"  ! Data quality: {Path(row['source_file']).name}: "
+                  f"{row['invalid_timestamps']} invalid timestamps, {row['duplicate_timestamp_rows']} duplicates, "
+                  f"{row['backward_clock_steps']} backward steps, {row['irregular_intervals']} irregular intervals.")
+
+
 def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: str,
               quiet: bool = False, merge_as: str | None = None) -> pd.DataFrame:
     """Analyse one group of files together and write its summary + plot.
@@ -880,6 +960,8 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
     `merge_as` stacks the files into one continuous series of that name instead of
     treating each as a separate sensor — that is how a room's years are joined.
     """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    write_input_quality(paths, out_dir, args.time_col)
     if merge_as:
         df = load_merged(paths, merge_as, time_col=args.time_col)
     else:
@@ -892,7 +974,20 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
         if df.empty:
             print("  ! No readings in the selected analysis period.")
             return pd.DataFrame()
+    before = df
     df, dropped_readings = clean_readings(df, args.keep_fault_values, args.valid_range)
+    cleaning = []
+    for sensor in df.columns:
+        series = before[sensor]
+        fault = series.isin(FAULT_VALUES) if not args.keep_fault_values else pd.Series(False, index=series.index)
+        outside = ((series < args.valid_range[0]) | (series > args.valid_range[1])) if args.valid_range is not None else pd.Series(False, index=series.index)
+        cleaning.append({"sensor": sensor, "scope": "selected period" if restrict else "full record",
+                         "non_null_before_filter": int(series.notna().sum()),
+                         "fault_code_readings": int(fault.sum()), "out_of_range_readings": int(outside.sum()),
+                         "removed_by_filter": int((fault | outside).sum()),
+                         "retained_readings": int(df[sensor].notna().sum())})
+    pd.DataFrame(cleaning).to_csv(out_dir / "reading_quality.csv", index=False)
+    del before
     for col, n in dropped_readings.items():
         # Always reported, batch or not: silently deleting readings would be worse
         # than the 100 K DeltaT it prevents.
@@ -920,8 +1015,23 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
         print("Readings per sensor: "
               + ", ".join(f"{s}={int(n):,}" for s, n in coverage.items()) + "\n")
 
+    rejected_path = out_dir / "rejected_windows.csv"
+    rejected_columns = ["sensor", "window", "window_start", "window_end", "observed_readings",
+                        "expected_readings", "coverage_pct", "insufficient_coverage", "excessive_gap"]
+    pd.DataFrame(columns=rejected_columns).to_csv(rejected_path, index=False)
+    def write_rejected(sensor, label, rows):
+        rows.insert(0, "sensor", sensor)
+        rows.insert(1, "window", label)
+        rows.to_csv(rejected_path, mode="a", index=False, header=False)
     summary, traces = analyse(df, args.windows, args.mean_flag, args.limits,
-                              args.min_coverage, args.max_gap_factor)
+                              args.min_coverage, args.max_gap_factor, write_rejected)
+    if not summary.empty:
+        quality_cols = ["sensor", "window", "sampling_step", "n_windows_candidates", "n_windows",
+                        "n_windows_invalid", "n_windows_dropped_coverage", "n_windows_dropped_gap",
+                        "pct_windows_invalid", "min_coverage", "maximum_allowed_gap", "coverage_pct", "largest_gap"]
+        summary[quality_cols].to_csv(out_dir / "window_quality.csv", index=False)
+    else:
+        pd.DataFrame(columns=["sensor", "window", "n_windows_candidates", "n_windows"]).to_csv(out_dir / "window_quality.csv", index=False)
 
     if not summary.empty:
         summary["analysis_period_start"] = getattr(args, "period_start", None) if restrict else None
@@ -1170,8 +1280,8 @@ def main() -> None:
     p.add_argument("--keep-fault-values", action="store_true",
                    help=f"keep the logger's fault codes {FAULT_VALUES} instead of "
                         f"blanking them (they inflate DeltaT to 100 K)")
-    p.add_argument("--period-start", default=None, help="YYYY-MM-DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS]")
-    p.add_argument("--period-end", default=None, help="YYYY-MM-DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS]")
+    p.add_argument("--period-start", default=None, help="YYYY-MM-DD, YYYY/MM/DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS]")
+    p.add_argument("--period-end", default=None, help="YYYY-MM-DD, YYYY/MM/DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS]")
     p.add_argument("--restrict-analysis", action="store_true", help="apply the selected period to statistics as well as plots")
     p.add_argument("--time-col", default="timestamp")
     p.add_argument("--out-prefix", default=None,
