@@ -1,54 +1,20 @@
-WG14 Fiji Plugin 1.0.0 - Executed validation
-
-Platform: Linux; OpenJDK 21.0.13; ImageJ API 1.54p.
-Python 3.12.14; NumPy 2.3.5; pandas 2.2.3; Matplotlib 3.10.8.
-Java class target: 8 (major 52). Java 8 itself was not executed.
-
-Original uploaded engine SHA-256 (matches bundled engine byte for byte):
-9203566b3defad3d125cfbe32dbf39f7ae48f0b10d8fc053713a184f63b51d21
-
-10 unittest tests passed, including multiple parameter/mode subcases:
-- Inclusive 13-sample one-hour windows at five-minute intervals.
-- Rolling ranges compared with a brute-force reference.
-- Equality to a compliance threshold.
-- Gap-spanning window exclusion and exact window counts.
-- Fault-code and valid-range filtering.
-- Packaged Java launcher statistics compared to the original engine.
-- Compare, merge, per-file, and by-room modes.
-- Same-room sensor spread.
-- Continuing after a bad file; explicit partial-failure status.
-- Short records, mixed usable/unusable groups, and invalid parameters.
-- Logger, wide, and tidy CSV formats.
-- Paths containing spaces and Unicode characters.
-
-Additional executed checks passed:
-- Launcher cancellation returns 130 and records cancelled status.
-- Missing Python executable writes a startup error log.
-- Java JSON escaping round-trips Unicode, quotes, backslashes, and newlines.
-- The documented example runs through the packaged Java launcher and returns
-  13/289 samples, 565/289 valid windows, and 0.06/1.44 C maxima (1h/24h).
-- Matching original/bundled script SHA-256.
-
-Test output included a fontconfig cache warning; PNG output was produced.
-Tests used synthetic data and the actual packaged JAR with headless Java.
-Interactive Fiji installation/dialogs were not exercised. No real logger file
-was supplied, so this is software validation, not scientific validation of room
-measurements or certification of protocol compliance.
-
-Unittest output:
-Fontconfig error: No writable cache directories
+WG14 1.1.0-dev - automated software validation
+Headless Java/Python tests with synthetic input; not a Fiji GUI or scientific validation.
 test_all_grouping_modes (__main__.LauncherChecks.test_all_grouping_modes) ... ok
-test_compare_matches_original_engine (__main__.LauncherChecks.test_compare_matches_original_engine) ... ok
+test_compare_matches_fixed_time_engine (__main__.LauncherChecks.test_compare_matches_fixed_time_engine) ... ok
 test_failure_keeps_good_file (__main__.LauncherChecks.test_failure_keeps_good_file) ... ok
 test_invalid_parameters (__main__.LauncherChecks.test_invalid_parameters) ... ok
 test_same_room_spread (__main__.LauncherChecks.test_same_room_spread) ... ok
 test_short_record_and_mixed_skips (__main__.LauncherChecks.test_short_record_and_mixed_skips) ... ok
 test_wide_and_tidy_inputs (__main__.LauncherChecks.test_wide_and_tidy_inputs) ... ok
+test_coverage_and_gap_independently (__main__.NumericalChecks.test_coverage_and_gap_independently) ... ok
 test_fault_filter_and_range (__main__.NumericalChecks.test_fault_filter_and_range) ... ok
 test_gap_guard (__main__.NumericalChecks.test_gap_guard) ... ok
 test_inclusive_endpoints_and_brute_force (__main__.NumericalChecks.test_inclusive_endpoints_and_brute_force) ... ok
+test_irregular_sampling_brute_force (__main__.NumericalChecks.test_irregular_sampling_brute_force) ... ok
+test_missing_data_never_extend_window (__main__.NumericalChecks.test_missing_data_never_extend_window) ... ok
 
 ----------------------------------------------------------------------
-Ran 10 tests in 26.465s
+Ran 13 tests in 18.449s
 
 OK
