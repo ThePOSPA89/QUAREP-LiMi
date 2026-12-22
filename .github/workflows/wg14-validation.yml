@@ -34,6 +34,12 @@ jobs:
         run: |
           set -o pipefail
           WG14_IJ_JAR="$PWD/ij.jar" python test_plugin.py 2>&1 | tee validation-output.txt
+      - name: Render validation PDF for layout inspection
+        run: |
+          if command -v pdftoppm >/dev/null; then
+            mkdir -p build/pdf_preview
+            pdftoppm -scale-to 1200 -png build/validation_report.pdf build/pdf_preview/page
+          fi
       - name: Package verified downloads
         shell: bash
         run: |
@@ -70,6 +76,8 @@ jobs:
             downloads/WG14_Fiji_Plugin_Source.zip
             downloads/SHA256SUMS.txt
             WG14/Fiji-plugin/VALIDATION.txt
+            WG14/Fiji-plugin/build/validation_report.pdf
+            WG14/Fiji-plugin/build/pdf_preview/
           if-no-files-found: error
       - name: Update tested downloads on development branch
         if: github.event_name == 'push' && github.ref == 'refs/heads/wg14/pdf-report'
