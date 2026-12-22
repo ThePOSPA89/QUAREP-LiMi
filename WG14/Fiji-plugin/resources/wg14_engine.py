@@ -556,6 +556,7 @@ def make_plot(
     out_path: str,
     humidity: pd.DataFrame | None = None,
     quiet: bool = False,
+    period_title: str | None = None,
 ) -> None:
     ev = worst_event(traces)
     hm = heatmap_table(traces)
@@ -677,6 +678,8 @@ def make_plot(
         cbar.formatter.set_useOffset(False)  # no 1e-15+3e-1 notation
         cbar.update_ticks()
 
+    if period_title:
+        fig.suptitle(period_title, fontsize=11)
     fig.tight_layout()
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
@@ -802,6 +805,40 @@ CONSOLE_COLS = ["sensor", "window", "dT_max_C", "dT_max_time", "dT_p95_C",
 QUALITY_COLS = ["sensor", "span_start", "span_end", "coverage_pct", "largest_gap"]
 
 
+def period_bounds(start=None, end=None):
+    """Parse optional local timestamps; a date-only end includes the whole day."""
+    def parse(value, is_end):
+        if value is None or value == "":
+            return None
+        if not isinstance(value, str) or not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?", value):
+            raise ValueError("Use YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS] for period bounds.")
+        ts = pd.Timestamp(value)
+        if is_end and len(value) == 10:
+            ts += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+        return ts
+    lo, hi = parse(start, False), parse(end, True)
+    if lo is not None and hi is not None and lo > hi:
+        raise ValueError("Period start must not be later than period end.")
+    return lo, hi
+
+
+def select_period(frame, args):
+    """Select inclusive bounds without mutating input. Match the data timezone."""
+    lo, hi = period_bounds(getattr(args, "period_start", None), getattr(args, "period_end", None))
+    if frame.index.tz is not None:
+        if lo is not None:
+            lo = lo.tz_localize(frame.index.tz)
+        if hi is not None:
+            hi = hi.tz_localize(frame.index.tz)
+    mask = np.ones(len(frame), dtype=bool)
+    if lo is not None:
+        mask &= frame.index >= lo
+    if hi is not None:
+        mask &= frame.index <= hi
+    return frame.loc[mask]
+
+
 def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: str,
               quiet: bool = False, merge_as: str | None = None) -> pd.DataFrame:
     """Analyse one group of files together and write its summary + plot.
@@ -817,6 +854,13 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
     else:
         df = load_wide(paths, time_col=args.time_col)
 
+    selected = bool(getattr(args, "period_start", None) or getattr(args, "period_end", None))
+    restrict = selected and getattr(args, "restrict_analysis", False)
+    if restrict:
+        df = select_period(df, args)
+        if df.empty:
+            print("  ! No readings in the selected analysis period.")
+            return pd.DataFrame()
     df, dropped_readings = clean_readings(df, args.keep_fault_values, args.valid_range)
     for col, n in dropped_readings.items():
         # Always reported, batch or not: silently deleting readings would be worse
@@ -830,6 +874,9 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
         except Exception as exc:
             print(f"  ! humidity panel skipped: {type(exc).__name__}: {exc}")
 
+    if len(df) < 2:
+        print("  ! Fewer than two timestamps in the analysis period; no valid windows.")
+        return pd.DataFrame()
     step = infer_step(df.index)
 
     if not quiet:
@@ -844,6 +891,11 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
 
     summary, traces = analyse(df, args.windows, args.mean_flag, args.limits,
                               args.min_coverage, args.max_gap_factor)
+
+    if not summary.empty:
+        summary["analysis_period_start"] = getattr(args, "period_start", None) if restrict else None
+        summary["analysis_period_end"] = getattr(args, "period_end", None) if restrict else None
+        summary["analysis_scope"] = "selected period" if restrict else "full record"
 
     if not quiet and len(summary):
         print("=== Sliding-window DeltaT summary ===")
@@ -880,8 +932,34 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
         print(f"\nsummary saved -> {summary_path}")
 
     plot_path = out_dir / f"{stem}_dT_plot.png"
-    make_plot(df, traces, args.limits, args.mean_flag, args.baseline,
-              str(plot_path), humidity=humidity, quiet=quiet)
+    plot_df = select_period(df, args) if selected else df
+    plot_traces = traces
+    if selected:
+        # Display only windows fully inside the selected plot range. In plot-only
+        # mode this never changes the full-record summary.
+        plot_traces = {}
+        lo, _ = period_bounds(getattr(args, "period_start", None), getattr(args, "period_end", None))
+        for label, trace in traces.items():
+            view = select_period(trace, args).copy()
+            if lo is not None:
+                bound = lo.tz_localize(view.index.tz) if view.index.tz is not None else lo
+                view.loc[view.index - pd.Timedelta(label) < bound, :] = np.nan
+            if len(view):
+                plot_traces[label] = view
+        if humidity is not None:
+            humidity = select_period(humidity, args)
+            if humidity.empty:
+                humidity = None
+    if not plot_df.empty:
+        title = None
+        if selected:
+            title = (f"Displayed: {getattr(args, 'period_start', None) or 'record start'} to "
+                     f"{getattr(args, 'period_end', None) or 'record end'} | "
+                     f"Summary: {'selected period' if restrict else 'full record'}")
+        make_plot(plot_df, plot_traces, args.limits, args.mean_flag, args.baseline,
+                  str(plot_path), humidity=humidity, quiet=quiet, period_title=title)
+    else:
+        print("  ! No readings in the selected visualization period; plot skipped.")
 
     if not quiet and len(summary):
         print()
@@ -1061,12 +1139,16 @@ def main() -> None:
     p.add_argument("--keep-fault-values", action="store_true",
                    help=f"keep the logger's fault codes {FAULT_VALUES} instead of "
                         f"blanking them (they inflate DeltaT to 100 K)")
+    p.add_argument("--period-start", default=None, help="YYYY-MM-DD or YYYY-MM-DD HH:MM")
+    p.add_argument("--period-end", default=None, help="YYYY-MM-DD or YYYY-MM-DD HH:MM")
+    p.add_argument("--restrict-analysis", action="store_true", help="apply the selected period to statistics as well as plots")
     p.add_argument("--time-col", default="timestamp")
     p.add_argument("--out-prefix", default=None,
                    help="prefix for output files (default: input stem)")
     p.add_argument("--out-dir", default=None,
                    help="directory for outputs (default: '.', or ./results for a bare run)")
     args = p.parse_args()
+    period_bounds(args.period_start, args.period_end)
 
     args.limits = parse_limits(args.limits)
     for key in args.limits:

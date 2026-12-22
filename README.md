@@ -27,7 +27,8 @@ windows, with explicit missing-data quality checks.
 
 Modes: compare files side by side, merge one room's records, analyse each file
 separately, or group yearly files by room. Outputs include summaries, plots,
-settings, software versions, and logs. Vendor limits are supplied by the user;
+settings, software versions, and logs. Optional start/end dates restrict detailed
+plots; a separate checkbox also restricts statistical analysis. Vendor limits are supplied by the user;
 no tolerance is assumed by default.
 
 ## Source and validation
@@ -37,8 +38,8 @@ windows (1 h, 12 h, 24 h by default), with configurable completeness and maximum
 sampling-gap criteria. The initial 95% / three-sample-step defaults are
 provisional and not WG14-approved thresholds; see the usage guide.
 
-Thirteen automated numerical and headless Java/Python tests passed in the
-current development build (1.1.0-dev). Testing used headless Java-to-Python execution; interactive Fiji dialogs
+See the validation report for the automated numerical and headless Java/Python
+checks of the current development build (1.2.0-dev). Testing used headless Java-to-Python execution; interactive Fiji dialogs
 still require a local smoke test. No real logger dataset was supplied for
 scientific validation.
 

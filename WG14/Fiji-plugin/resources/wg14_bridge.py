@@ -30,6 +30,12 @@ def validate(config):
         raise ValueError("Each limit label must match an analysed window label exactly.")
     if any(not np.isfinite(v) or v < 0 for v in limits.values()):
         raise ValueError("Limits must be finite and nonnegative.")
+    config.setdefault("period_start", "")
+    config.setdefault("period_end", "")
+    config.setdefault("restrict_analysis", False)
+    engine.period_bounds(config["period_start"], config["period_end"])
+    if not isinstance(config["restrict_analysis"], bool):
+        raise ValueError("restrict_analysis must be true or false")
     config.setdefault("min_coverage", 0.95)
     config.setdefault("max_gap_factor", 3.0)
     for key in ("min_coverage", "max_gap_factor", "mean_flag", "baseline"):
@@ -72,7 +78,7 @@ def main(config_path):
     paths, args = validate(config)
     out = config_path.parent
     manifest = {
-        "plugin_version": "1.1.0-dev",
+        "plugin_version": "1.2.0-dev",
         "started_utc": datetime.now(timezone.utc).isoformat(),
         "versions": {"python": platform.python_version(), "numpy": np.__version__,
                      "pandas": pd.__version__, "matplotlib": matplotlib.__version__},
@@ -120,7 +126,9 @@ def main(config_path):
             if args.same_room and args.mode == "compare":
                 frame = engine.load_wide([str(p) for p in files], time_col=args.time_col)
                 frame, _ = engine.clean_readings(frame, args.keep_fault_values, args.valid_range)
-                spread = engine.inter_sensor_spread(frame, engine.infer_step(frame.index))
+                if args.restrict_analysis:
+                    frame = engine.select_period(frame, args)
+                spread = engine.inter_sensor_spread(frame, engine.infer_step(frame.index)) if len(frame) >= 2 else pd.Series(dtype=float)
                 if len(spread):
                     spread.rename("spread_C").to_csv(destination / "inter_sensor_spread.csv", index_label="timestamp")
                     print("  Same-room spread: max %.2f C, mean %.2f C (%d bins with >=2 sensors)" %

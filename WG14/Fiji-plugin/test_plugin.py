@@ -182,11 +182,55 @@ class LauncherChecks(unittest.TestCase):
         self.assertEqual(manifest["status"], "completed_with_skips")
 
     def test_invalid_parameters(self):
-        for change in [dict(windows=["0h"]), dict(limits=["12h=1"]), dict(valid_range=[40, 5]), dict(min_coverage=0), dict(max_gap_factor=0.5)]:
+        for change in [dict(windows=["0h"]), dict(limits=["12h=1"]), dict(valid_range=[40, 5]), dict(min_coverage=0), dict(max_gap_factor=0.5), dict(period_start='2024-02-30'), dict(period_start='2025-01-01', period_end='2024-01-01')]:
             with self.subTest(change=change):
                 code, manifest, out, log = self.run_plugin(**change)
                 self.assertEqual(code, 1, log)
                 self.assertIn("ValueError", log)
+
+    def test_period_selection(self):
+        # 6 hours at five-minute intervals = 73 samples; 61 one-hour windows.
+        settings = dict(inputs=[self.input1], windows=["1h"], limits=["1h=1.0"],
+                        period_start="2024-01-01 06:00", period_end="2024-01-01 12:00")
+        code, manifest, out, log = self.run_plugin(**settings)
+        self.assertEqual(code, 0, log)
+        row = pd.read_csv(out / "all_groups_dT_summary.csv").iloc[0]
+        self.assertEqual(row.n_windows, 289)
+        self.assertEqual(row.analysis_scope, "full record")
+        self.assertEqual(len(list(out.glob("*/*_dT_plot.png"))), 1)
+        code, manifest, out, log = self.run_plugin(**settings, restrict_analysis=True)
+        self.assertEqual(code, 0, log)
+        row = pd.read_csv(out / "all_groups_dT_summary.csv").iloc[0]
+        self.assertEqual(row.n_windows, 61)
+        self.assertEqual(row.analysis_scope, "selected period")
+        self.assertEqual(pd.Timestamp(row.span_start), pd.Timestamp("2024-01-01 06:00"))
+        self.assertEqual(pd.Timestamp(row.span_end), pd.Timestamp("2024-01-01 12:00"))
+        self.assertEqual(manifest["configuration"]["period_start"], settings["period_start"])
+
+    def test_period_date_only_and_empty(self):
+        code, manifest, out, log = self.run_plugin(inputs=[self.input1], windows=["1h"],
+            limits=[], period_start="2024-01-01", period_end="2024-01-01", restrict_analysis=True)
+        self.assertEqual(code, 0, log)
+        row = pd.read_csv(out / "all_groups_dT_summary.csv").iloc[0]
+        self.assertEqual(row.n_windows, 276)  # 288 readings, inclusive 13-point windows
+        code, manifest, out, log = self.run_plugin(inputs=[self.input1], period_start="2030-01-01",
+            restrict_analysis=True)
+        self.assertEqual(code, 3, log)
+        self.assertEqual(manifest["status"], "no_valid_windows")
+        code, manifest, out, log = self.run_plugin(inputs=[self.input1], period_start="2030-01-01")
+        self.assertEqual(code, 0, log)
+        self.assertFalse(list(out.glob("*/*_dT_plot.png")))
+        self.assertTrue((out / "all_groups_dT_summary.csv").exists())
+
+    def test_period_same_room_spread(self):
+        second = fixture(self.folder / "sensor B.csv", offset=1)
+        code, manifest, out, log = self.run_plugin(inputs=[self.input1, second], same_room=True,
+            windows=["1h"], limits=[], period_start="2024-01-01 06:00",
+            period_end="2024-01-01 12:00", restrict_analysis=True)
+        self.assertEqual(code, 0, log)
+        spread = pd.read_csv(next(out.glob("*/inter_sensor_spread.csv")))
+        self.assertEqual(len(spread), 73)
+        np.testing.assert_allclose(spread.spread_C, 1)
 
     def test_wide_and_tidy_inputs(self):
         index = pd.date_range("2024", periods=301, freq="5min")
