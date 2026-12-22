@@ -806,20 +806,47 @@ QUALITY_COLS = ["sensor", "span_start", "span_end", "coverage_pct", "largest_gap
 
 
 def period_bounds(start=None, end=None):
-    """Parse optional local timestamps; a date-only end includes the whole day."""
+    """Parse local timestamps; date-only end includes the whole day."""
     def parse(value, is_end):
-        if value is None or value == "":
+        field = "Period end" if is_end else "Period start"
+        if value is None or (isinstance(value, str) and not value.strip()):
             return None
-        if not isinstance(value, str) or not re.fullmatch(
-                r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?", value):
-            raise ValueError("Use YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS] for period bounds.")
-        ts = pd.Timestamp(value)
-        if is_end and len(value) == 10:
-            ts += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+        error = (f"{field}: invalid value {value!r}. Use YYYY-MM-DD or DD.MM.YYYY, "
+                 "optionally followed by HH:MM[:SS]. Example: 2025-07-31 18:00. "
+                 "For the entire last day, enter the date only.")
+        if not isinstance(value, str):
+            raise ValueError(error)
+        match = re.fullmatch(
+            r"(?P<date>\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\.\d{1,2}\.\d{4})"
+            r"(?:(?:\s+|T|,\s*)(?P<h>\d{1,2}):(?P<m>\d{2})(?::(?P<s>\d{2}))?)?",
+            value.strip())
+        if not match:
+            raise ValueError(error)
+        date = match["date"]
+        if "." in date:
+            day, month, year = map(int, date.split("."))
+        else:
+            year, month, day = map(int, date.split("-"))
+        try:
+            ts = pd.Timestamp(year=year, month=month, day=day)
+            if match["h"] is None:
+                if is_end:
+                    ts += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+            else:
+                h, m, sec = int(match["h"]), int(match["m"]), int(match["s"] or 0)
+                if h == 24 and m == sec == 0 and is_end:
+                    # End-of-day shorthand, not a reading at the next midnight.
+                    ts += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+                elif h < 24 and m < 60 and sec < 60:
+                    ts += pd.Timedelta(hours=h, minutes=m, seconds=sec)
+                else:
+                    raise ValueError(error)
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(error) from exc
         return ts
     lo, hi = parse(start, False), parse(end, True)
     if lo is not None and hi is not None and lo > hi:
-        raise ValueError("Period start must not be later than period end.")
+        raise ValueError(f"Period start {start!r} must not be later than period end {end!r}.")
     return lo, hi
 
 
@@ -1139,8 +1166,8 @@ def main() -> None:
     p.add_argument("--keep-fault-values", action="store_true",
                    help=f"keep the logger's fault codes {FAULT_VALUES} instead of "
                         f"blanking them (they inflate DeltaT to 100 K)")
-    p.add_argument("--period-start", default=None, help="YYYY-MM-DD or YYYY-MM-DD HH:MM")
-    p.add_argument("--period-end", default=None, help="YYYY-MM-DD or YYYY-MM-DD HH:MM")
+    p.add_argument("--period-start", default=None, help="YYYY-MM-DD or DD.MM.YYYY, optionally HH:MM[:SS]")
+    p.add_argument("--period-end", default=None, help="YYYY-MM-DD or DD.MM.YYYY, optionally HH:MM[:SS]")
     p.add_argument("--restrict-analysis", action="store_true", help="apply the selected period to statistics as well as plots")
     p.add_argument("--time-col", default="timestamp")
     p.add_argument("--out-prefix", default=None,
