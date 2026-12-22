@@ -66,6 +66,18 @@ Defaults: windows `1h 12h 24h`, mean flag `1.5 C`,
 plot baseline `23 C`, minimum coverage 95%, maximum gap 3 inferred sample steps. The mean flag is tentative. The plot's
 baseline band is a visual reference, not a vendor compliance test.
 
+**Optional period selection:** Enter a start and/or end as `YYYY-MM-DD` or
+`YYYY-MM-DD HH:MM[:SS]` using the same clock as the logger. An end date without
+an explicit time includes the whole day. Leave both blank for the whole record.
+By default only detailed temperature, DeltaT, humidity, worst-event and heatmap
+plots are restricted; the summary CSV, overview chart and same-room spread use
+the entire record. Only DeltaT windows fully inside the displayed period are
+shown. Check **Restrict statistical analysis to selected period too** to use
+only measurements in that period for all statistics and charts. The selected
+bounds and analysis scope are saved in the run configuration and summary.
+If no measurements fall in the display period, detailed plots are skipped;
+if analysis is restricted, the group is reported as having no valid windows.
+
 Limits are **blank by default**. To use your room's actual tolerance values,
 enter, for example, `1h=1.0 24h=2.0`; these are examples, not prescribed limits.
 Labels must exactly match a configured window label. Compliance tests the
@@ -134,8 +146,7 @@ separate. No valid windows means no assessment. A within-limit result
 applies only to valid windows, not unobserved periods.
 
 Adjacent windows overlap and are not independent experimental replicates.
-The revised method requires software and scientific validation. Previously
-published JAR/ZIP files remain old builds until rebuilt and replaced.
+The revised method requires software and scientific validation. The downloadable JAR and source ZIP are rebuilt by the automated test workflow.
 
 ## Smoke test
 
