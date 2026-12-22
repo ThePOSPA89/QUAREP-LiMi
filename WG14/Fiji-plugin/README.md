@@ -130,7 +130,7 @@ The reports do not silently correct the logger clock or change the established
 fixed-time DeltaT calculation. Duplicate handling remains unchanged (first
 retained timestamp for ordinary files; tidy input uses its existing pivot).
 The input audit refers to full files even when statistical analysis is restricted.
-The data quality summary opens in ImageJ at the end of the run.
+The data quality summary opens in ImageJ at the end of the run if its optional checkbox is enabled.
 
 ### Temperature sensor positions
 
