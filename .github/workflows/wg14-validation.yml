@@ -7,7 +7,7 @@ on:
     paths: ['WG14/Fiji-plugin/**', '.github/workflows/wg14-validation.yml']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build-test:
     runs-on: ubuntu-latest
@@ -28,9 +28,56 @@ jobs:
         run: curl --fail --location --retry 3 https://repo.maven.apache.org/maven2/net/imagej/ij/1.54p/ij-1.54p.jar -o ij.jar
       - run: python build.py ij.jar
       - name: Run numerical and Java/Python integration checks
-        run: WG14_IJ_JAR="$PWD/ij.jar" python test_plugin.py
+        shell: bash
+        run: |
+          set -o pipefail
+          WG14_IJ_JAR="$PWD/ij.jar" python test_plugin.py 2>&1 | tee validation-output.txt
+      - name: Package verified downloads
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, shutil, zipfile
+          root = Path.cwd()
+          target = root.parents[1] / "downloads"
+          target.mkdir(exist_ok=True)
+          jar = root / "dist/WG14_Temperature_Analysis.jar"
+          shutil.copy2(jar, target / jar.name)
+          report = ("WG14 1.1.0-dev - automated software validation\n"
+                    "Headless Java/Python tests with synthetic input; not a Fiji GUI or scientific validation.\n"
+                    + (root / "validation-output.txt").read_text())
+          (root / "VALIDATION.txt").write_text(report)
+          with zipfile.ZipFile(target / "WG14_Fiji_Plugin_Source.zip", "w", zipfile.ZIP_DEFLATED) as z:
+              for folder in ("resources", "src", "example_data"):
+                  for f in sorted((root / folder).rglob("*")):
+                      if f.is_file() and "__pycache__" not in f.parts:
+                          z.write(f, f.relative_to(root))
+              for name in ("README.md", "VALIDATION.txt", "requirements.txt", "build.py", "test_plugin.py", "LauncherLifecycleCheck.java"):
+                  f = root / name
+                  if f.exists():
+                      z.write(f, name)
+          names = ["WG14_Fiji_Plugin_Source.zip", jar.name]
+          (target / "SHA256SUMS.txt").write_text("".join(
+              f"{hashlib.sha256((target / name).read_bytes()).hexdigest()}  {name}\n" for name in names))
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: WG14-Temperature-Analysis-tested
-          path: WG14/Fiji-plugin/dist/WG14_Temperature_Analysis.jar
+          path: |
+            downloads/WG14_Temperature_Analysis.jar
+            downloads/WG14_Fiji_Plugin_Source.zip
+            downloads/SHA256SUMS.txt
+            WG14/Fiji-plugin/VALIDATION.txt
           if-no-files-found: error
+      - name: Update tested downloads on development branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/wg14/fixed-time-windows'
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add downloads/WG14_Temperature_Analysis.jar downloads/WG14_Fiji_Plugin_Source.zip downloads/SHA256SUMS.txt WG14/Fiji-plugin/dist/WG14_Temperature_Analysis.jar WG14/Fiji-plugin/VALIDATION.txt
+          if ! git diff --cached --quiet; then
+            git commit -m "Publish validated WG14 development packages"
+            git push origin HEAD:refs/heads/wg14/fixed-time-windows
+          fi
