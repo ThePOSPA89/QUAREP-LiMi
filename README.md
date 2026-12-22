@@ -1,8 +1,8 @@
 # QUAREP-LiMi — WG14 Fiji plugin
 
 A Fiji / ImageJ menu plugin for the supplied WG14 sliding-window room-temperature
-CSV analysis. It runs the original Python engine in external CPython, preserving
-its calculations and plots.
+CSV analysis. It runs the WG14 Python engine in external CPython using fixed elapsed-time
+windows, with explicit missing-data quality checks.
 
 ## Download
 
@@ -32,12 +32,13 @@ no tolerance is assumed by default.
 
 ## Source and validation
 
-Source is in [`WG14/Fiji-plugin`](WG14/Fiji-plugin). The supplied analysis engine
-is bundled unchanged in the JAR. It uses count-based windows and the original
-elapsed-span gap guard; consult the usage guide for method details.
+Source is in [`WG14/Fiji-plugin`](WG14/Fiji-plugin). The current analysis engine is bundled in the JAR. It uses fixed elapsed-time
+windows (1 h, 12 h, 24 h by default), with configurable completeness and maximum
+sampling-gap criteria. The initial 95% / three-sample-step defaults are
+provisional and not WG14-approved thresholds; see the usage guide.
 
-Ten automated tests passed, with additional launcher lifecycle and sample-data
-checks. Testing used headless Java-to-Python execution; interactive Fiji dialogs
+Thirteen automated numerical and headless Java/Python tests passed in the
+current development build (1.1.0-dev). Testing used headless Java-to-Python execution; interactive Fiji dialogs
 still require a local smoke test. No real logger dataset was supplied for
 scientific validation.
 
