@@ -38,8 +38,8 @@ public class WG14_Temperature_Analysis implements PlugIn {
             settings.addStringField("Window durations (space separated)", "1h 12h 24h", 30);
             settings.addStringField("Limits (optional; e.g. 1h=1.0 24h=2.0)", "", 30);
             settings.addStringField("Timestamp column", "timestamp", 24);
-            settings.addStringField("Period start (optional; YYYY-MM-DD HH:MM)", "", 24);
-            settings.addStringField("Period end (optional; YYYY-MM-DD HH:MM)", "", 24);
+            settings.addStringField("Period start (optional)", "", 24);
+            settings.addStringField("Period end (optional)", "", 24);
             settings.addCheckbox("Restrict statistical analysis to selected period too", false);
             settings.addNumericField("Mean flag threshold (C; tentative)", 1.5, 2);
             settings.addNumericField("Plot baseline (C)", 23.0, 2);
@@ -51,7 +51,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             settings.addCheckbox("Sensors are co-located in ONE room (compare mode only)", false);
             settings.addCheckbox("Open combined summary in ImageJ", true);
             settings.addCheckbox("Open overview chart in ImageJ", true);
-            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nBlank period bounds use the full record; a date-only end includes the whole day.\nBy default the period affects detailed plots only, not the summary or overview.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
+            settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nDates: YYYY-MM-DD or DD.MM.YYYY, optionally HH:MM[:SS].\nBlank bounds use the full record; date-only end or 24:00 includes the whole day.\nBy default the period affects detailed plots only, not the summary or overview.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
             settings.showDialog();
             if (settings.wasCanceled()) return;
             String python = settings.getNextString().trim();
