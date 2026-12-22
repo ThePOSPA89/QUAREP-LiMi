@@ -65,8 +65,11 @@ public class WG14_Temperature_Analysis implements PlugIn {
             settings.addCheckbox("Keep logger fault values (-40 and 60 C)", false);
             settings.addCheckbox("Include humidity plot when available", false);
             settings.addCheckbox("Sensors are co-located in ONE room (compare mode only)", false);
-            settings.addCheckbox("Open combined summary in ImageJ", true);
-            settings.addCheckbox("Open overview chart in ImageJ", true);
+            settings.addChoice("Open detailed analysis plots in ImageJ",
+                new String[]{"First plot (default)", "All plots", "Do not open"}, "First plot (default)");
+            settings.addCheckbox("Open combined summary in ImageJ", false);
+            settings.addCheckbox("Open data quality report in ImageJ", false);
+            settings.addCheckbox("Open overview chart in ImageJ", false);
             settings.addMessage("Limits are supplied by you; no vendor tolerance is assumed.\nDates: YYYY-MM-DD, YYYY/MM/DD, DD.MM.YYYY or YYYY.MM.DD., optionally HH:MM[:SS].\nChoose CSV days to open a date picker after this dialog.\nBlank bounds use the full record; date-only end or 24:00 includes the whole day.\nBy default the period affects detailed plots only, not the summary or overview.\nFixed-time windows never extend beyond their nominal duration. Coverage/gap defaults are provisional.\nThe next dialog selects a parent folder for a NEW results directory.");
             settings.showDialog();
             if (settings.wasCanceled()) return;
@@ -84,7 +87,8 @@ public class WG14_Temperature_Analysis implements PlugIn {
             boolean restrictAnalysis = settings.getNextBoolean();
             boolean recordPositions = !singleCsv && settings.getNextBoolean();
             boolean keepFaults = settings.getNextBoolean(), humidity = settings.getNextBoolean(), sameRoom = settings.getNextBoolean();
-            boolean openSummary = settings.getNextBoolean(), openChart = settings.getNextBoolean();
+            int detailedPlotMode = settings.getNextChoiceIndex();
+            boolean openSummary = settings.getNextBoolean(), openQuality = settings.getNextBoolean(), openChart = settings.getNextBoolean();
             if (python.isEmpty() || timeCol.isEmpty() || windows.isEmpty()) throw new IllegalArgumentException("Python executable, timestamp column and windows are required.");
             if (!Double.isFinite(mean) || mean < 0 || !Double.isFinite(baseline) || !Double.isFinite(coverage) || coverage <= 0 || coverage > 1 || !Double.isFinite(maxGap) || maxGap < 1)
                 throw new IllegalArgumentException("Enter finite settings; mean threshold >= 0, coverage > 0 and <= 100%, maximum gap >= 1 sample step.");
@@ -128,7 +132,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             config.put("with_humidity", humidity); config.put("same_room", sameRoom);
             Files.write(runDir.resolve("wg14_run.json"), json(config).getBytes(StandardCharsets.UTF_8));
             Prefs.set("wg14.python", python);
-            launch(python, runDir, openSummary, openChart);
+            launch(python, runDir, detailedPlotMode, openSummary, openQuality, openChart);
         } catch (Exception ex) { IJ.error(TITLE, ex.getClass().getSimpleName() + ": " + ex.getMessage()); }
     }
 
@@ -337,7 +341,25 @@ public class WG14_Temperature_Analysis implements PlugIn {
         return result;
     }
 
-    static void launch(final String python, final Path runDir, final boolean openSummary, final boolean openChart) {
+    /** Select only the detailed figures generated in this run's numbered group directories. */
+    static List<Path> detailedPlots(Path runDir) throws IOException {
+        List<Path> plots = new ArrayList<Path>();
+        try (DirectoryStream<Path> groups = Files.newDirectoryStream(runDir)) {
+            for (Path group : groups) {
+                if (!Files.isDirectory(group, LinkOption.NOFOLLOW_LINKS) ||
+                    !group.getFileName().toString().matches("[0-9]+_.+")) continue;
+                try (DirectoryStream<Path> files = Files.newDirectoryStream(group, "*_dT_plot.png")) {
+                    for (Path plot : files)
+                        if (Files.isRegularFile(plot, LinkOption.NOFOLLOW_LINKS)) plots.add(plot);
+                }
+            }
+        }
+        Collections.sort(plots);
+        return plots;
+    }
+
+    static void launch(final String python, final Path runDir, final int detailedPlotMode,
+                       final boolean openSummary, final boolean openQuality, final boolean openChart) {
         final AtomicBoolean cancel = new AtomicBoolean(false);
         final JDialog progress = new JDialog(IJ.getInstance(), TITLE, false);
         JPanel panel = new JPanel(); panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
@@ -358,15 +380,27 @@ public class WG14_Temperature_Analysis implements PlugIn {
                 try {
                     int code = get();
                     if (code == 130) { IJ.showMessage(TITLE, "Analysis cancelled. Partial results and run.log are in:\n" + runDir); return; }
-                    if (openSummary && Files.exists(runDir.resolve("all_groups_dT_summary.csv"))) IJ.open(runDir.resolve("all_groups_dT_summary.csv").toString());
-                    if (Files.exists(runDir.resolve("all_groups_input_data_quality.csv"))) IJ.open(runDir.resolve("all_groups_input_data_quality.csv").toString());
-                    if (openChart && Files.exists(runDir.resolve("all_groups_dT_overview.png"))) IJ.open(runDir.resolve("all_groups_dT_overview.png").toString());
                     String status = code == 0 ? "Analysis completed." : code == 2 ? "One or more groups failed. Review manifest.json and run.log." :
                         code == 3 ? "No valid analysis windows. Review record lengths, sampling intervals and gaps." :
                         code == 4 ? "Analysis completed with groups that have no valid windows. Review manifest.json." :
                         "Analysis failed (exit " + code + "). Check Python 3.10+ and dependencies; review run.log.";
-                    IJ.showMessage(TITLE, status + "\nResults: " + runDir);
-                } catch (Exception ex) { IJ.error(TITLE, "Could not run Python: " + ex.getMessage() + "\nUse the full path to your Python executable.\nLog/results: " + runDir); }
+                    if (code != 0) IJ.showMessage(TITLE, status + "\nResults: " + runDir);
+                    else IJ.showStatus(status);
+                    IJ.log(status + "\nResults: " + runDir);
+                    if (openSummary && Files.exists(runDir.resolve("all_groups_dT_summary.csv"))) IJ.open(runDir.resolve("all_groups_dT_summary.csv").toString());
+                    if (openQuality && Files.exists(runDir.resolve("all_groups_input_data_quality.csv"))) IJ.open(runDir.resolve("all_groups_input_data_quality.csv").toString());
+                    if (openChart && Files.exists(runDir.resolve("all_groups_dT_overview.png"))) IJ.open(runDir.resolve("all_groups_dT_overview.png").toString());
+                    // Open the detailed temperature/DeltaT figure last, so it remains in front.
+                    if (detailedPlotMode != 2) {
+                        List<Path> plots = detailedPlots(runDir);
+                        if (plots.isEmpty()) IJ.log("No detailed analysis plot was generated for the selected period.");
+                        else {
+                            int count = detailedPlotMode == 0 ? 1 : plots.size();
+                            for (int i = 0; i < count; i++) IJ.open(plots.get(i).toString());
+                            if (count < plots.size()) IJ.log("Opened the first detailed plot; all " + plots.size() + " plots are saved in the results folders.");
+                        }
+                    }
+                } catch (Exception ex) { IJ.error(TITLE, "Could not complete analysis or open results: " + ex.getMessage() + "\nLog/results: " + runDir); }
             }
         }.execute();
     }
