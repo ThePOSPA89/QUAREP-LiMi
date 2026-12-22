@@ -145,6 +145,24 @@ class LauncherChecks(unittest.TestCase):
         self.assertTrue((out / "all_groups_dT_overview.png").is_file())
         self.assertEqual(len(list(out.glob("*/*_dT_plot.png"))), 1)
 
+    def test_single_csv_position(self):
+        assignment = dict(sensor_position="Inside incubator", position_notes="Air near sample")
+        code, manifest, out, log = self.run_plugin(inputs=[self.input1], single_csv_position=assignment)
+        self.assertEqual(code, 0, log)
+        self.assertEqual(manifest["configuration"]["single_csv_position"], assignment)
+        summary = pd.read_csv(out / "all_groups_dT_summary.csv")
+        self.assertTrue((summary.sensor_position == "Inside incubator").all())
+        self.assertTrue((summary.position_notes == "Air near sample").all())
+        meta = pd.read_csv(out / "all_groups_sensor_positions.csv")
+        self.assertEqual(len(meta), 1)
+        self.assertEqual(meta.iloc[0].source_files, str(self.input1.resolve()))
+        expected, _ = engine.analyse(engine.load_wide([self.input1]), ["1h", "24h"], 1.5, {"1h": 1., "24h": 2.})
+        for column in ("sensor", "window", "n_windows", "dT_max_C", "compliant"):
+            self.assertEqual(summary[column].tolist(), expected[column].tolist(), column)
+        code, manifest, out, log = self.run_plugin(single_csv_position=assignment)
+        self.assertEqual(code, 1, log)
+        self.assertIn("Single CSV position requires exactly one input", log)
+
     def test_sensor_positions_and_scan(self):
         import base64
         index = pd.date_range("2024", periods=301, freq="5min")

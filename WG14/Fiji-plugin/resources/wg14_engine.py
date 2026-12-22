@@ -978,11 +978,12 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
 
     # Metadata describes the actual analysis series, never changes its values.
     assigned = getattr(args, "sensor_positions", {}) or {}
+    file_position = getattr(args, "single_csv_position", None) or {}
     positions = {}
     position_rows = []
     for sensor in df.columns:
         name = str(sensor)
-        meta = assigned.get(name, {})
+        meta = assigned.get(name, file_position)
         position = meta.get("sensor_position", "Not specified")
         notes = meta.get("position_notes", "")
         positions[name] = {"sensor_position": position, "position_notes": notes}
