@@ -51,7 +51,7 @@ jobs:
           target.mkdir(exist_ok=True)
           jar = root / "dist/WG14_Temperature_Analysis.jar"
           shutil.copy2(jar, target / jar.name)
-          report = ("WG14 1.5.1-dev - automated software validation\n"
+          report = ("WG14 1.5.2-dev - automated software validation\n"
                     "Headless Java/Python tests with synthetic input; not a Fiji GUI or scientific validation.\n"
                     + (root / "validation-output.txt").read_text())
           (root / "VALIDATION.txt").write_text(report)
@@ -80,7 +80,7 @@ jobs:
             WG14/Fiji-plugin/build/pdf_preview/
           if-no-files-found: error
       - name: Update tested downloads on development branch
-        if: github.event_name == 'push' && github.ref == 'refs/heads/wg14/no-single-overview'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/wg14/report-sensor-names'
         shell: bash
         working-directory: ${{ github.workspace }}
         run: |
@@ -89,5 +89,5 @@ jobs:
           git add downloads/WG14_Temperature_Analysis.jar downloads/WG14_Fiji_Plugin_Source.zip downloads/SHA256SUMS.txt WG14/Fiji-plugin/dist/WG14_Temperature_Analysis.jar WG14/Fiji-plugin/VALIDATION.txt
           if ! git diff --cached --quiet; then
             git commit -m "Publish validated WG14 development packages"
-            git push origin HEAD:refs/heads/wg14/no-single-overview
+            git push origin HEAD:refs/heads/wg14/report-sensor-names
           fi

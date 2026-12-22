@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_pdf import PdfPages
+from wg14_engine import measurement_label, measurement_tag
 
 NAVY = "#18354a"
 TEAL = "#167984"
@@ -48,7 +49,7 @@ class TextPages:
         self.fig.text(.925, .955, "ROOM TEMPERATURE", color=GREY, fontsize=8, ha="right")
         self.fig.add_artist(plt.Line2D([.075, .925], [.937, .937], transform=self.fig.transFigure, color=TEAL, lw=1.5))
         self.fig.text(.075, .908, title, fontsize=19, weight="bold", color=NAVY, va="top")
-        self.fig.text(.075, .045, f"WG14 {self.version}  |  Development analysis report", fontsize=8, color=GREY)
+        self.fig.text(.075, .045, f"WG14 {self.version}  |  Room temperature report", fontsize=8, color=GREY)
         self.fig.text(.925, .045, f"Text page {self.page}", ha="right", fontsize=8, color=GREY)
         self.y = .855
 
@@ -98,14 +99,23 @@ def create_report(out, manifest, combined):
     config = manifest["configuration"]
     version = manifest["plugin_version"]
     warning = config["warning_fraction"]
-    path = out / "WG14_Room_Temperature_Report.pdf"
+    # Use the actual analysis sensor IDs and positions, even when no valid
+    # windows were available. Keep the original file identities in the report.
+    source = out / "all_groups_sensor_positions.csv"
+    records = pd.read_csv(source, dtype=str, keep_default_na=False).to_dict("records") if source.is_file() else []
+    if not records:
+        records = [{"sensor": Path(item["path"]).stem,
+                    **(config.get("single_csv_position") or {})} for item in manifest["inputs"]]
+    labels = [measurement_label(item["sensor"], item, short_id=len(records) == 1) for item in records]
+    heading = " | ".join(labels)
+    path = out / f"WG14_{measurement_tag(labels)}_Report.pdf"
     temporary = path.with_suffix(".tmp.pdf")
-    with PdfPages(temporary, metadata={"Title": "WG14 Room Temperature Analysis Report",
+    with PdfPages(temporary, metadata={"Title": f"WG14 Room Temperature Analysis Report | {heading}",
                   "Author": "QUAREP-LiMi WG14 analysis tool",
-                  "Subject": "Fixed elapsed-time DeltaT and data quality; development report"}) as pdf:
+                  "Subject": "Room temperature stability and data quality"}) as pdf:
         doc = TextPages(pdf, version)
         doc.start("Room temperature analysis")
-        doc.line("Fixed elapsed-time sliding windows | Development report", size=12, color=TEAL)
+        doc.line(heading, size=12, color=TEAL, bold=True)
         doc.line(f"Run started (UTC): {manifest['started_utc']}")
         doc.line(f"Run status: {manifest['status']}  |  Groups: {len(manifest['jobs'])}")
         doc.section("Assessment at a glance")

@@ -57,6 +57,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import os
 import re
@@ -589,6 +590,30 @@ def _draw_series(ax, series: pd.Series, binned: bool, **kw) -> None:
     ax.plot(seg.index, seg.values, **kw)
 
 
+def measurement_label(sensor, meta, short_id=False):
+    """Human-readable sensor and physical location; original IDs stay in CSVs."""
+    name = str(sensor)
+    if short_id:
+        match = re.fullmatch(r"(?:19|20)\d{2}[_ -]?(CH[A-Za-z0-9_-]+)", name, re.I)
+        if match:
+            name = match[1]
+    position = str(meta.get("sensor_position") or "Not specified")
+    if position == "Other (describe)" and meta.get("position_notes"):
+        position = str(meta["position_notes"])
+    return f"{name} — {position}"
+
+
+def measurement_tag(labels):
+    """Portable, bounded filename component, with collision-resistant truncation."""
+    text = "__".join(labels)
+    parts = [re.sub(r"[^A-Za-z0-9_-]+", "_", label.replace(" — ", "_")).strip("_-")
+             for label in labels]
+    tag = "__".join(p for p in parts if p) or "measurement"
+    if len(tag) > 160:
+        tag = tag[:140].rstrip("_-") + "_" + hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
+    return tag
+
+
 def make_plot(
     df: pd.DataFrame,
     traces: dict[str, pd.DataFrame],
@@ -724,9 +749,12 @@ def make_plot(
         cbar.formatter.set_useOffset(False)  # no 1e-15+3e-1 notation
         cbar.update_ticks()
 
-    if period_title:
-        fig.suptitle(period_title, fontsize=11)
-    fig.tight_layout()
+    labels = [measurement_label(s, (sensor_positions or {}).get(str(s), {}), short_id=len(df.columns) == 1) for s in df.columns]
+    heading = " | ".join(labels)
+    if len(heading) > 150:
+        heading = heading[:147] + "…"
+    fig.suptitle(heading + ("\n" + period_title if period_title else ""), fontsize=11)
+    fig.tight_layout(rect=(0, 0, 1, 0.96 if not period_title else 0.94))
     fig.savefig(out_path, dpi=120)
     plt.close(fig)
     if not quiet:
@@ -1126,7 +1154,8 @@ def run_group(paths: list[str], args: argparse.Namespace, out_dir: Path, stem: s
     if not quiet:
         print(f"\nsummary saved -> {summary_path}")
 
-    plot_path = out_dir / f"{stem}_dT_plot.png"
+    labels = [measurement_label(name, meta, short_id=len(positions) == 1) for name, meta in positions.items()]
+    plot_path = out_dir / f"{measurement_tag(labels)}_dT_plot.png"
     plot_df = select_period(df, args) if selected else df
     plot_traces = traces
     if selected:

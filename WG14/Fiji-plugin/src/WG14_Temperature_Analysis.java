@@ -365,6 +365,17 @@ public class WG14_Temperature_Analysis implements PlugIn {
         return plots;
     }
 
+    /** Report names include measurement identity; find only the completed report. */
+    static List<Path> pdfReports(Path runDir) throws IOException {
+        List<Path> reports = new ArrayList<Path>();
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(runDir, "WG14_*_Report.pdf")) {
+            for (Path report : files)
+                if (Files.isRegularFile(report, LinkOption.NOFOLLOW_LINKS)) reports.add(report);
+        }
+        Collections.sort(reports);
+        return reports;
+    }
+
     static void launch(final String python, final Path runDir, final int detailedPlotMode,
                        final boolean openSummary, final boolean openQuality, final boolean openChart, final boolean openPdf) {
         final AtomicBoolean cancel = new AtomicBoolean(false);
@@ -397,9 +408,12 @@ public class WG14_Temperature_Analysis implements PlugIn {
                     if (openSummary && Files.exists(runDir.resolve("all_groups_dT_summary.csv"))) IJ.open(runDir.resolve("all_groups_dT_summary.csv").toString());
                     if (openQuality && Files.exists(runDir.resolve("all_groups_input_data_quality.csv"))) IJ.open(runDir.resolve("all_groups_input_data_quality.csv").toString());
                     if (openChart && Files.exists(runDir.resolve("all_groups_dT_overview.png"))) IJ.open(runDir.resolve("all_groups_dT_overview.png").toString());
-                    if (openPdf && Files.isRegularFile(runDir.resolve("WG14_Room_Temperature_Report.pdf"))) {
-                        try { java.awt.Desktop.getDesktop().open(runDir.resolve("WG14_Room_Temperature_Report.pdf").toFile()); }
-                        catch (Exception ex) { IJ.log("PDF saved; could not open the system PDF viewer: " + ex.getMessage()); }
+                    if (openPdf) {
+                        try {
+                            List<Path> reports = pdfReports(runDir);
+                            if (reports.size() == 1) java.awt.Desktop.getDesktop().open(reports.get(0).toFile());
+                            else IJ.log("PDF report not uniquely identified. Review the results directory.");
+                        } catch (Exception ex) { IJ.log("PDF saved; could not open the system PDF viewer: " + ex.getMessage()); }
                     }
                     // Open the detailed temperature/DeltaT figure last, so it remains in front.
                     if (detailedPlotMode != 2) {

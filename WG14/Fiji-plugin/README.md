@@ -159,7 +159,7 @@ metadata suggestions, not approved WG14 protocol requirements.
 
 ### Automatic PDF report
 
-Each completed run writes `WG14_Room_Temperature_Report.pdf` in the results
+Each completed run writes `WG14_<sensor>_<position>_Report.pdf` in the results
 folder (no additional Python packages). It contains a screening summary,
 analysis settings and scope, sensor positions and source files, statistics for
 each window duration, data-quality audit, filtering and rejection counts,
@@ -190,7 +190,7 @@ The tentative mean flag and temperature plot reference band are not these limits
   source-file identities.
 * `all_groups_dT_overview.png`: comparison chart, only for multiple CSVs when measured results exist. A single CSV has no comparison figure or comparison PDF page.
 * One numbered subdirectory per group containing the original `*_dT_summary.csv`
-  and `*_dT_plot.png`. Plots retain raw/envelope temperatures, window DeltaT,
+  and `<sensor>_<position>_dT_plot.png`. For a single sensor named `2022CH1A`, the display ID is `CH1A`; the original name stays in the source metadata. Multi-sensor names include their identities and positions, shortened if necessary. Plots retain raw/envelope temperatures, window DeltaT,
   worst-event zoom, optional humidity, and the original conditional heatmap.
 * `wg14_run.json`: selected files and analysis parameters; this can reproduce a run.
 * `manifest.json`: file sizes and modification times, software versions, engine
