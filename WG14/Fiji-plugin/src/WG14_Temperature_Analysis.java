@@ -41,6 +41,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             List<File> inputs = chooseInputs(mode);
             if (inputs.isEmpty()) return;
 
+            boolean singleCsv = inputs.size() == 1;
             GenericDialog settings = new GenericDialog(TITLE + " - Settings");
             settings.addStringField("Python executable", Prefs.get("wg14.python", IJ.isWindows() ? "python" : "python3"), 42);
             settings.addStringField("Window durations (space separated)", "1h 12h 24h", 30);
@@ -50,7 +51,12 @@ public class WG14_Temperature_Analysis implements PlugIn {
             settings.addStringField("Period end (optional)", "", 24);
             settings.addCheckbox("Choose start/end days from selected CSV files", false);
             settings.addCheckbox("Restrict statistical analysis to selected period too", false);
-            settings.addCheckbox("Record temperature sensor positions (optional metadata)", true);
+            if (singleCsv) {
+                settings.addChoice("Sensor position (optional)", SENSOR_POSITIONS, SENSOR_POSITIONS[0]);
+                settings.addStringField("Position details (optional)", "", 32);
+            } else {
+                settings.addCheckbox("Record temperature sensor positions (optional metadata)", true);
+            }
             settings.addNumericField("Mean flag threshold (C; tentative)", 1.5, 2);
             settings.addNumericField("Plot baseline (C)", 23.0, 2);
             settings.addNumericField("Minimum coverage (%, provisional)", 95.0, 1);
@@ -71,10 +77,12 @@ public class WG14_Temperature_Analysis implements PlugIn {
             String periodStart = settings.getNextString().trim(), periodEnd = settings.getNextString().trim();
             double mean = settings.getNextNumber(), baseline = settings.getNextNumber();
             double coverage = settings.getNextNumber() / 100.0, maxGap = settings.getNextNumber();
+            String singlePosition = singleCsv ? settings.getNextChoice() : "Not specified";
+            String singleDetails = singleCsv ? settings.getNextString().trim() : "";
             List<String> range = tokens(settings.getNextString());
             boolean chooseDays = settings.getNextBoolean();
             boolean restrictAnalysis = settings.getNextBoolean();
-            boolean recordPositions = settings.getNextBoolean();
+            boolean recordPositions = !singleCsv && settings.getNextBoolean();
             boolean keepFaults = settings.getNextBoolean(), humidity = settings.getNextBoolean(), sameRoom = settings.getNextBoolean();
             boolean openSummary = settings.getNextBoolean(), openChart = settings.getNextBoolean();
             if (python.isEmpty() || timeCol.isEmpty() || windows.isEmpty()) throw new IllegalArgumentException("Python executable, timestamp column and windows are required.");
@@ -87,6 +95,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
                 if (!Double.isFinite(low) || !Double.isFinite(high) || low > high) throw new IllegalArgumentException("Invalid temperature range.");
                 bounds = Arrays.asList(low, high);
             }
+            if ("Other (describe)".equals(singlePosition) && singleDetails.isEmpty()) throw new IllegalArgumentException("Please describe the sensor position selected as Other.");
             if (sameRoom && mode != 0) throw new IllegalArgumentException("Same-room sensor spread is available in Compare mode. Merging files creates one continuous sensor record.");
             if (chooseDays) {
                 String[] chosen = choosePeriodDays(python, timeCol, inputs, periodStart, periodEnd);
@@ -107,6 +116,12 @@ public class WG14_Temperature_Analysis implements PlugIn {
             config.put("mode", MODE_KEYS[mode]); config.put("inputs", paths);
             config.put("windows", windows); config.put("limits", limits); config.put("time_col", timeCol);
             config.put("sensor_positions", sensorPositions);
+            if (singleCsv) {
+                Map<String,Object> position = new LinkedHashMap<String,Object>();
+                position.put("sensor_position", singlePosition);
+                position.put("position_notes", singleDetails);
+                config.put("single_csv_position", position);
+            }
             config.put("period_start", periodStart); config.put("period_end", periodEnd); config.put("restrict_analysis", restrictAnalysis);
             config.put("mean_flag", mean); config.put("baseline", baseline); config.put("min_coverage", coverage); config.put("max_gap_factor", maxGap);
             config.put("valid_range", bounds); config.put("keep_fault_values", keepFaults);
@@ -185,7 +200,7 @@ public class WG14_Temperature_Analysis implements PlugIn {
             if (result.isEmpty()) return result;
             JPanel dialog = new JPanel(new java.awt.BorderLayout(5,8));
             JPanel header = new JPanel(); header.setLayout(new BoxLayout(header, BoxLayout.Y_AXIS));
-            header.add(new JLabel("Select the physical position of each temperature sensor."));
+            header.add(new JLabel("Select the physical measurement location for each CSV / analysis record."));
             header.add(new JLabel("Optional metadata only; does not change calculation or limits."));
             if (mode == 1 || mode == 3)
                 header.add(new JLabel("Merged files must describe the same physical measurement location."));
