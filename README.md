@@ -6,12 +6,15 @@ windows, with explicit missing-data quality checks.
 
 ## Download
 
-- **[Download the ready-to-install Fiji plugin (.jar)](https://github.com/ThePOSPA89/QUAREP-LiMi/raw/refs/heads/main/downloads/WG14_Temperature_Analysis.jar)**
-- [Download source code, documentation, and sample data (.zip)](https://github.com/ThePOSPA89/QUAREP-LiMi/raw/refs/heads/main/downloads/WG14_Fiji_Plugin_Source.zip)
+**First public beta: [v1.5.2-beta.1](https://github.com/ThePOSPA89/QUAREP-LiMi/releases/tag/v1.5.2-beta.1)** — for community testing and protocol validation.
+
+- [Download the ready-to-install Fiji plugin (.jar)](https://github.com/ThePOSPA89/QUAREP-LiMi/releases/download/v1.5.2-beta.1/WG14_Temperature_Analysis.jar)
+- [Download source code, documentation, and synthetic sample data (.zip)](https://github.com/ThePOSPA89/QUAREP-LiMi/releases/download/v1.5.2-beta.1/WG14_Fiji_Plugin_Source.zip)
+- [Real logger test dataset (2022CH1A.CSV)](https://github.com/ThePOSPA89/QUAREP-LiMi/releases/download/v1.5.2-beta.1/2022CH1A.CSV)
 - [Full installation and usage guide](WG14/Fiji-plugin/README.md)
-- [Sample temperature CSV](WG14/Fiji-plugin/example_data/demo_room.csv)
-- [Validation report](WG14/Fiji-plugin/VALIDATION.txt)
-- [Download checksums](downloads/SHA256SUMS.txt)
+- [Validation report](https://github.com/ThePOSPA89/QUAREP-LiMi/releases/download/v1.5.2-beta.1/VALIDATION.txt)
+- [Release asset checksums](https://github.com/ThePOSPA89/QUAREP-LiMi/releases/download/v1.5.2-beta.1/SHA256SUMS.txt)
+- [All published releases](https://github.com/ThePOSPA89/QUAREP-LiMi/releases)
 
 ## Install and run
 
@@ -40,8 +43,8 @@ provisional and not WG14-approved thresholds; see the usage guide.
 
 See the validation report for the automated numerical and headless Java/Python
 checks of the current development build (1.5.2-dev). Testing used headless Java-to-Python execution; interactive Fiji dialogs
-still require a local smoke test. No real logger dataset was supplied for
-scientific validation.
+still require a local smoke test. The supplied real logger dataset was used for a software functionality check;
+independent scientific validation remains necessary.
 
 The analysis script was supplied by the repository owner. This software port
 does not imply official QUAREP-LiMi endorsement or protocol certification.
